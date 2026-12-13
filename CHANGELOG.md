@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.7 — 2026-12-14
+
+- 额度卡片按 0.1.5560 契约声明 `usage.actions`，控制台按钮宿主可达；无凭据目录回退现在携带 `magpie.fellBack`，避免把静态兜底误当实时目录。
+- 面板 JSON 改为流式限量读取：超过 512 KiB 立即取消请求并报 `panel_too_large`，不再等整个正文读入内存后才发现超限。
+- 面板单飞读取隔离等待者取消：一个调用方取消只会取消自己，不会毒化共享请求或其它等待者；缓存命中返回副本，调用方修改结果不会污染下次读取。
+- `asked`/`refresh` 可绕过 60 秒额度缓存，`printOnly` 不写缓存；新增对应离线回归。
+- 45 项离线测试、`scripts/check.mjs` 与 `git diff --check` 全通过。上游 `/api/health` 继续返回单次 302，本版本未做新的计费请求。
+
 ## 0.1.6 — 2026-12-14
 
 - 302 诊断只描述当前响应：站外 `Location` → `upstream_blocked` / `site_blocked`，不推断全站故障、IP 封禁或账号状态；错误文本不回显 Location（防泄漏查询参数）。站内登录跳转 → `session_required`，其它站内重定向 → `panel_redirect`。

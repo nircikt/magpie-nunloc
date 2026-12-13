@@ -32,12 +32,17 @@ export function modelEntry(raw, baseURL = UNCONFIGURED, dynamic = false) {
 export function fallbackModels(baseURL = UNCONFIGURED, dynamic = false) {
   return { [FALLBACK.id]: modelEntry(FALLBACK, baseURL, dynamic) };
 }
+function fallbackResult(baseURL = UNCONFIGURED) {
+  const models = fallbackModels(baseURL, true);
+  models[Symbol.for('magpie.fellBack')] = true;
+  return models;
+}
 export function createCatalog(fetchImpl, options = {}) {
   const cache = new Map();
   const pending = new Map();
   return async function models(auth) {
     let c;
-    try { c = credentials(auth, options); } catch { return fallbackModels(UNCONFIGURED, true); }
+    try { c = credentials(auth, options); } catch { return fallbackResult(UNCONFIGURED); }
     const key = createHash('sha256').update(`${c.baseURL}\0${c.key}`).digest('hex');
     const old = cache.get(key);
     const copy = v => { const x = structuredClone(v.models); if (v.failed) x[Symbol.for('magpie.fellBack')] = true; return x; };

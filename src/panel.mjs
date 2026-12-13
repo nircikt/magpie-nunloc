@@ -24,6 +24,44 @@ const isSensitive = (k) => STRIP.has(k.toLowerCase()) || /_(key|secret|token|pas
 const USER_KEYS = new Set(['id', 'uid', 'name', 'username', 'display_name', 'nickname', 'created_at', 'created', 'status', 'enabled', 'email', 'balance', 'used', 'requests', 'last_used'])
 const MAX_BYTES = 512 * 1024
 
+const abortError = signal => Object.assign(new Error(signal?.reason?.message || '面板请求已取消'), { code: 'panel_cancelled' })
+function waitFor(job, signal) {
+  if (!signal) return job
+  if (signal.aborted) return Promise.reject(abortError(signal))
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(abortError(signal))
+    signal.addEventListener('abort', abort, { once: true })
+    job.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
+}
+
+async function readTextLimited(body, maxBytes, signal) {
+  if (!body) return ''
+  const reader = body.getReader()
+  const chunks = []
+  let size = 0
+  const cancel = () => { reader.cancel().catch(() => {}) }
+  signal?.addEventListener('abort', cancel, { once: true })
+  try {
+    for (;;) {
+      if (signal?.aborted) throw Object.assign(new Error('面板请求已取消或超时'), { code: 'panel_cancelled' })
+      const { done, value } = await reader.read()
+      if (signal?.aborted) throw Object.assign(new Error('面板请求已取消或超时'), { code: 'panel_cancelled' })
+      if (done) break
+      size += value?.byteLength ?? 0
+      if (size > maxBytes) {
+        cancel()
+        throw Object.assign(new Error('面板响应超过字节上限'), { code: 'panel_too_large' })
+      }
+      chunks.push(Buffer.from(value))
+    }
+    return Buffer.concat(chunks, size).toString('utf8')
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+    reader.releaseLock()
+  }
+}
+
 export function redact(value, depth = 0) {
   if (depth > 8 || value == null) return value
   if (Array.isArray(value)) return value.slice(0, 500).map((v) => redact(v, depth + 1))
@@ -66,43 +104,38 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
   const cache = new Map()
   const inflight = new Map()
 
-  async function get(path, cookie, { deadlineMs = 20000, signal } = {}) {
+  async function get(path, cookie, { deadlineMs = 20000, signal, refresh = false, cacheable = true } = {}) {
     const id = createHash('sha256').update(`${cookie}\0${path}`).digest('hex')
     const hit = cache.get(id)
-    if (hit && hit.until > Date.now()) return hit.value
-    if (inflight.has(id)) return inflight.get(id)
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new Error('deadline')), deadlineMs)
-    timer.unref?.()
-    const onHostAbort = () => controller.abort(new Error('aborted'))
-    if (signal?.aborted) controller.abort(new Error('aborted'))
-    else signal?.addEventListener?.('abort', onHostAbort, { once: true })
-    const job = (async () => {
-      let value
-      try {
-        const res = await fetchImpl(`${SITE}${path}`, {
-          method: 'GET',
-          redirect: 'manual',
-          signal: controller.signal,
-          headers: { accept: 'application/json', cookie, 'user-agent': UA, 'accept-encoding': 'identity' },
-        })
-        await checkResponse(res, path)
-        const text = await res.text()
-        if (text.length > MAX_BYTES) throw Object.assign(new Error('面板响应过大'), { code: 'panel_too_large' })
-        value = JSON.parse(text)
-        cache.set(id, { value, until: Date.now() + 60000 })
-        if (cache.size > 64) cache.delete(cache.keys().next().value)
-        return value
-      } catch (err) {
-        throw err
-      } finally {
-        clearTimeout(timer)
-        signal?.removeEventListener?.('abort', onHostAbort)
-        inflight.delete(id)
-      }
-    })()
-    inflight.set(id, job)
-    return job
+    if (!refresh && cacheable && hit && hit.until > Date.now()) return structuredClone(hit.value)
+    if (!inflight.has(id)) {
+      // The shared read owns its deadline; an individual waiter's cancellation never poisons it.
+      const controller = new AbortController()
+      // A waiter's abort never cancels the shared operation for everyone. It rejects
+      // only that waiter via waitFor below; the request owns its own deadline/signal.
+      const timer = setTimeout(() => controller.abort(Object.assign(new Error('面板读取超时'), { code: 'panel_timeout' })), Math.min(40000, Math.max(1, deadlineMs)))
+      const job = (async () => {
+        try {
+          const res = await Promise.resolve().then(() => fetchImpl(`${SITE}${path}`, {
+            method: 'GET', redirect: 'manual', signal: controller.signal,
+            headers: { accept: 'application/json', ...(cookie ? { cookie } : {}), 'user-agent': UA, 'accept-encoding': 'identity' },
+          }))
+          await checkResponse(res, path)
+          const text = await readTextLimited(res.body, MAX_BYTES, controller.signal)
+          const value = JSON.parse(text)
+          if (cacheable) {
+            cache.set(id, { value, until: Date.now() + 60000 })
+            if (cache.size > 64) cache.delete(cache.keys().next().value)
+          }
+          return value
+        } finally {
+          clearTimeout(timer)
+          inflight.delete(id)
+        }
+      })()
+      inflight.set(id, job)
+    }
+    return structuredClone(await waitFor(inflight.get(id), signal))
   }
 
   async function call(path, account, options) {
@@ -123,7 +156,7 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
       const cookie = cookieOf(auth)
       if (!cookie) return { plan: 'NunLoc', windows: [], error: '未导入面板 Cookie：只能聊天，余额与日志需在登录时附带面板 Cookie', signIn: 'kept' }
       try {
-        const me = await get('/api/me', cookie, { deadlineMs: Number.isFinite(ctx.timeoutMs) && ctx.timeoutMs > 0 ? ctx.timeoutMs : 20000, signal: ctx.signal })
+        const me = await get('/api/me', cookie, { deadlineMs: Number.isFinite(ctx.timeoutMs) && ctx.timeoutMs > 0 ? ctx.timeoutMs : 20000, signal: ctx.signal, refresh: ctx.refresh === true || ctx.asked === true, cacheable: ctx.printOnly !== true })
         const { windows } = windowsOf(me)
         return { plan: 'NunLoc', user: me?.user?.name ?? me?.user?.username, windows }
       } catch (err) {

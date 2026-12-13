@@ -23,6 +23,20 @@ test('the plugin loader enforces a configured response limit', async () => {
   assert.equal(res.status, 502);
   assert.equal((await res.json()).error.code, 'upstream_too_large');
 });
+test('missing credentials mark the static dynamic catalog as fallback', async () => {
+  const catalog = createCatalog(async () => { throw new Error('must stay offline') });
+  const models = await catalog(null);
+  assert.deepEqual(Object.keys(models), ['Apex Atlas']);
+  assert.equal(models[Symbol.for('magpie.fellBack')], true);
+});
+test('card action declaration is exposed through usage and dispatched by id', async () => {
+  const plugin = await NunLocPlugin({ magpie: { cardActions: true } }, { direct: false, fetch: async () => { throw new Error('must stay offline') } });
+  const usage = await plugin.auth.usage(async () => auth);
+  assert.deepEqual(usage.actions, [{ id: 'console', label: '打开 NunLoc 控制台' }]);
+  assert.deepEqual(await plugin.auth.action(async () => auth, {}, { id: 'console' }), { url: 'https://nun.loc.cc' });
+  const plain = await NunLocPlugin({}, { direct: false, fetch: async () => { throw new Error('must stay offline') } });
+  assert.equal((await plain.auth.usage(async () => auth)).actions, undefined);
+});
 test('login credentials top level and cookie metadata', () => {
   const r = loginRecord({ baseURL: base, key: 'Bearer fixture-key', cookie: 'session=fixture' });
   assert.equal(r.type, 'success'); assert.equal(r.key, 'fixture-key');

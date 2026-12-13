@@ -35,6 +35,45 @@ test('usage reads /api/me once per minute per cookie', async () => {
   assert.equal(hits, 1); assert.equal(a.plan, 'NunLoc'); assert.equal(b.windows[0].balance, 5)
 })
 
+test('active usage refresh bypasses the one-minute cache', async () => {
+  let hits = 0
+  const p = panel(async () => json({ user: { name: 'n' }, balance: { value: ++hits } }))
+  assert.equal((await p.usage(auth)).windows[0].balance, 1)
+  assert.equal((await p.usage(auth)).windows[0].balance, 1)
+  assert.equal((await p.usage(auth, { refresh: true })).windows[0].balance, 2)
+  assert.equal(hits, 2)
+})
+
+test('shared panel read isolates waiter cancellation and cache values', async () => {
+  let hits = 0, release
+  const p = panel(async () => { hits++; await new Promise(r => { release = r }); return json({ user: { name: 'n' }, balance: { value: 7 } }) })
+  const controller = new AbortController()
+  const cancelled = p.tools.nunloc_account.execute({}, { abort: controller.signal })
+  await new Promise(r => setTimeout(r, 5))
+  const joined = p.tools.nunloc_account.execute({})
+  controller.abort()
+  assert.equal((await cancelled).code, 'panel_cancelled')
+  release()
+  const result = await joined
+  assert.equal(result.ok, true)
+  result.account.user.name = 'mutated'
+  const cached = await p.tools.nunloc_account.execute({})
+  assert.equal(cached.account.user.name, 'n')
+  assert.equal(hits, 1)
+})
+
+test('panel response size cap counts bytes and cancels an oversized stream', async () => {
+  let cancelled = false
+  const body = new ReadableStream({
+    pull(controller) { controller.enqueue(new Uint8Array(512 * 1024 + 1)) },
+    cancel() { cancelled = true },
+  })
+  const result = await panel(async () => new Response(body, { headers: { 'content-type': 'application/json' } })).tools.nunloc_account.execute({})
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'panel_too_large')
+  assert.equal(cancelled, true)
+})
+
 test('panel 401 is session_required and never marks the API key expired', async () => {
   const p = panel(async () => json({ error: '请先登录。' }, 401))
   const u = await p.usage(auth)
@@ -95,22 +134,15 @@ test('every tool declares a closed schema and an execute function', async () => 
   }
 })
 
-test('host abort signal reaches the panel request (55s tool budget)', async () => {
-  let seen = null
-  const impl = async (url, init) => { seen = init.signal; return json({ user: { name: 'n' }, balance: { value: 1 } }) }
-  const dead = new AbortController()
-  dead.abort()
-  await panel(impl).tools.nunloc_account.execute({}, { abort: dead.signal })
-  assert.ok(seen, 'panel fetch must run'); assert.equal(seen.aborted, true, 'pre-aborted host signal must be forwarded')
-
-  const live = new AbortController()
-  let release
+test('a cancelled waiter never poisons the shared panel fetch', async () => {
+  let seen = null, release
   const slow = async (url, init) => { seen = init.signal; await new Promise(r => { release = r }); return json({ user: { name: 'n' } }) }
+  const live = new AbortController()
   const pending = panel(slow).tools.nunloc_account.execute({}, { abort: live.signal })
   await new Promise(r => setTimeout(r, 10))
-  assert.equal(seen.aborted, false, 'a live host signal must not abort the panel request')
+  assert.equal(seen.aborted, false, 'one waiter abort must not cancel the shared request')
   live.abort()
-  assert.equal(seen.aborted, true, 'aborting the host signal must abort the in-flight panel request')
   release()
-  await pending
+  assert.equal((await pending).code, 'panel_cancelled')
+  assert.equal(seen.aborted, false)
 })

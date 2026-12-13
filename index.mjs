@@ -14,6 +14,7 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
   const directory = configDirectory(input);
   const catalog = createCatalog(fetchImpl, options);
   const panel = createPanel({ fetchImpl, resolveAuth: account => storedAccount(directory, account) });
+  const actions = input.magpie?.cardActions === true ? [{ id: 'console', label: '打开 NunLoc 控制台' }] : [];
   return {
     config: async cfg => {
       if (!cfg || typeof cfg !== 'object') return;
@@ -55,10 +56,14 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
         return { baseURL: c.baseURL, apiKey: c.key, fetch: createRelay({ fetchImpl, ...c, timeoutMs: options.timeoutMs, idleMs: options.idleMs, maxBytes: options.maxBytes }) };
       },
       async usage(getAuth, provider, context = {}) {
-        try { return await panel.usage(await getAuth(), context ?? {}); }
-        catch { return { plan: NAME, windows: [], signIn: 'kept', error: '面板用量暂未读取；API Key 保持不变' }; }
+        try {
+          const result = await panel.usage(await getAuth(), context ?? {});
+          return actions.length ? { ...result, actions } : result;
+        } catch {
+          return { plan: NAME, windows: [], signIn: 'kept', error: '面板用量暂未读取；API Key 保持不变', ...(actions.length ? { actions } : {}) };
+        }
       },
-      ...(input.magpie?.cardActions === true ? {
+      ...(actions.length ? {
         async action(getAuth, provider, { id } = {}) {
           if (id === 'console') return { url: SITE };
           return { message: '未知动作' };

@@ -6,8 +6,12 @@ NunLoc（`https://nun.loc.cc` 中转站面板）的 Magpie provider 插件：Ope
 
 ```powershell
 magpie plugin add github:nircikt/magpie-nunloc
+magpie plugin login nunloc        # 先登录：provider 条目要等账号写入后才落盘
 magpie provider on nunloc
+magpie provider test nunloc
 ```
+
+顺序重要：没有账号时 `magpie providers.json` 里还没有这个 provider，`provider on` 会报 `no provider "nunloc"`（先登录再开即可，不需要重启 magpie）。
 
 ## 登录方式
 
@@ -70,5 +74,14 @@ magpie provider on nunloc
 node --test tests/*.test.mjs
 node scripts/check.mjs
 ```
+
+真机链路自检（走插件自己的 transport + relay，含 SSE 帧计数）：
+
+```powershell
+$env:NUNLOC_KEY='om-…'; $env:NUNLOC_BASE='https://api.nun.loc.cc/<前缀>/v1'
+node scripts/live-check.mjs
+```
+
+退出码：`0` 正常 · `2` 站点正在对本机 IP 回 `302 → google.com`（反滥用窗口，停手等恢复）· `3` 缺凭据 · `1` 其他失败。
 
 MIT.

@@ -62,6 +62,37 @@ test('shared panel read isolates waiter cancellation and cache values', async ()
   assert.equal(hits, 1)
 })
 
+test('panel deadline releases single flight even when fetch ignores abort', async () => {
+  let hits = 0, release, cancelled = false
+  const p = panel(async () => {
+    hits++
+    if (hits === 1) return new Promise(resolve => { release = () => resolve(new Response(new ReadableStream({ cancel() { cancelled = true } }), { headers: { 'content-type': 'application/json' } })) })
+    return json({ balance: { value: 9 } })
+  })
+  let watchdog
+  try {
+    const result = await Promise.race([
+      p.usage(auth, { timeoutMs: 5 }),
+      new Promise(resolve => { watchdog = setTimeout(() => resolve({ error: 'watchdog' }), 100) }),
+    ])
+    assert.notEqual(result.error, 'watchdog', 'deadline must settle independently of fetch')
+    assert.match(result.error, /超时/)
+    release()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(cancelled, true, 'late response must be discarded and cancelled')
+    assert.equal((await p.usage(auth)).windows[0].balance, 9)
+    assert.equal(hits, 2)
+  } finally { clearTimeout(watchdog); release?.() }
+})
+
+test('pre-aborted panel callers do not start a network read', async () => {
+  let hits = 0
+  const p = panel(async () => { hits++; return json({}) })
+  const controller = new AbortController(); controller.abort()
+  assert.equal((await p.tools.nunloc_account.execute({}, { abort: controller.signal })).code, 'panel_cancelled')
+  assert.equal(hits, 0)
+})
+
 test('panel response size cap counts bytes and cancels an oversized stream', async () => {
   let cancelled = false
   const body = new ReadableStream({
@@ -71,6 +102,29 @@ test('panel response size cap counts bytes and cancels an oversized stream', asy
   const result = await panel(async () => new Response(body, { headers: { 'content-type': 'application/json' } })).tools.nunloc_account.execute({})
   assert.equal(result.ok, false)
   assert.equal(result.code, 'panel_too_large')
+  assert.equal(cancelled, true)
+})
+
+test('public health uses bounded redacted reads without credentials or caching', async () => {
+  let hits = 0
+  const p = panel(async (url, init) => {
+    hits++
+    assert.equal(url, 'https://nun.loc.cc/api/health')
+    assert.equal(init.headers.cookie, undefined)
+    return json({ version: 'fixture', token: 'secret' })
+  })
+  assert.deepEqual(await p.tools.nunloc_health.execute({}), { ok: true, health: { version: 'fixture' } })
+  await p.tools.nunloc_health.execute({})
+  assert.equal(hits, 2)
+  const dead = new AbortController(); dead.abort()
+  assert.equal((await p.tools.nunloc_health.execute({}, { abort: dead.signal })).code, 'panel_cancelled')
+  assert.equal(hits, 2)
+  let cancelled = false
+  const big = panel(async () => new Response(new ReadableStream({
+    pull(controller) { controller.enqueue(new Uint8Array(512 * 1024 + 1)) },
+    cancel() { cancelled = true },
+  })))
+  assert.equal((await big.tools.nunloc_health.execute({})).code, 'panel_too_large')
   assert.equal(cancelled, true)
 })
 

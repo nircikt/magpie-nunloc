@@ -24,7 +24,7 @@ const isSensitive = (k) => STRIP.has(k.toLowerCase()) || /_(key|secret|token|pas
 const USER_KEYS = new Set(['id', 'uid', 'name', 'username', 'display_name', 'nickname', 'created_at', 'created', 'status', 'enabled', 'email', 'balance', 'used', 'requests', 'last_used'])
 const MAX_BYTES = 512 * 1024
 
-const abortError = signal => Object.assign(new Error(signal?.reason?.message || '面板请求已取消'), { code: 'panel_cancelled' })
+const abortError = signal => Object.assign(new Error(signal?.reason?.message || '面板请求已取消'), { code: signal?.reason?.code === 'panel_timeout' ? 'panel_timeout' : 'panel_cancelled' })
 function waitFor(job, signal) {
   if (!signal) return job
   if (signal.aborted) return Promise.reject(abortError(signal))
@@ -105,6 +105,7 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
   const inflight = new Map()
 
   async function get(path, cookie, { deadlineMs = 20000, signal, refresh = false, cacheable = true } = {}) {
+    if (signal?.aborted) throw abortError(signal)
     const id = createHash('sha256').update(`${cookie}\0${path}`).digest('hex')
     const hit = cache.get(id)
     if (!refresh && cacheable && hit && hit.until > Date.now()) return structuredClone(hit.value)
@@ -116,12 +117,16 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
       const timer = setTimeout(() => controller.abort(Object.assign(new Error('面板读取超时'), { code: 'panel_timeout' })), Math.min(40000, Math.max(1, deadlineMs)))
       const job = (async () => {
         try {
-          const res = await Promise.resolve().then(() => fetchImpl(`${SITE}${path}`, {
+          const request = Promise.resolve().then(() => fetchImpl(`${SITE}${path}`, {
             method: 'GET', redirect: 'manual', signal: controller.signal,
             headers: { accept: 'application/json', ...(cookie ? { cookie } : {}), 'user-agent': UA, 'accept-encoding': 'identity' },
           }))
-          await checkResponse(res, path)
-          const text = await readTextLimited(res.body, MAX_BYTES, controller.signal)
+          request.then(res => {
+            if (controller.signal.aborted) res.body?.cancel()?.catch?.(() => {})
+          }, () => {}).catch(() => {})
+          const res = await waitFor(request, controller.signal)
+          await waitFor(checkResponse(res, path), controller.signal)
+          const text = await waitFor(readTextLimited(res.body, MAX_BYTES, controller.signal), controller.signal)
           const value = JSON.parse(text)
           if (cacheable) {
             cache.set(id, { value, until: Date.now() + 60000 })
@@ -170,9 +175,7 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
         args: args(),
         async execute(_args = {}, ctx = {}) {
           return guard(async () => {
-            const res = await fetchImpl(`${SITE}/api/health`, { redirect: 'manual', signal: ctx?.abort, headers: { accept: 'application/json', 'user-agent': UA } })
-            await checkResponse(res, '/api/health')
-            return { ok: true, health: await res.json() }
+            return { ok: true, health: redact(await get('/api/health', '', { signal: ctx?.abort, cacheable: false })) }
           })
         },
       },

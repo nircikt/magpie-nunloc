@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { baseOf, keyOf, loginRecord, importCustom, storedAccount } from '../src/auth.mjs';
@@ -57,6 +57,25 @@ test('catalog failure short-caches fallback', async () => {
   const catalog = createCatalog(async () => { count++; return new Response('', { status: 302, headers: { location: 'https://www.google.com/' } }); });
   const a = await catalog(auth); await catalog(auth);
   assert.equal(count, 1); assert.equal(a[Symbol.for('magpie.fellBack')], true);
+});
+test('captured vendor payload maps to the declared capabilities', async () => {
+  const captured = JSON.parse(await readFile(new URL('./fixtures/models.captured.json', import.meta.url), 'utf8'));
+  const catalog = createCatalog(async () => new Response(JSON.stringify(captured), { status: 200, headers: { 'content-type': 'application/json' } }));
+  const models = await catalog(auth);
+  assert.deepEqual(Object.keys(models), ['Apex Atlas']);
+  const m = models['Apex Atlas'];
+  assert.equal(m.name, 'Apex Atlas');
+  assert.equal(m.toolcall, true);
+  assert.equal(m.reasoning, true);
+  assert.equal(m.capabilities.input.text, true);
+  assert.equal(m.capabilities.input.image, true);
+  assert.equal(m.capabilities.input.audio, false);
+  assert.equal(m.capabilities.output.text, true);
+  assert.equal(m.limit, undefined);
+  assert.equal(m.cost, undefined);
+  const health = JSON.parse(await readFile(new URL('./fixtures/health.captured.json', import.meta.url), 'utf8'));
+  assert.equal(health.ok, true);
+  assert.equal(health.version, '2.0.0');
 });
 test('transport refuses plain http and honours pre-aborted signals', async () => {
   const direct = createDirectFetch({ timeoutMs: 1000 });

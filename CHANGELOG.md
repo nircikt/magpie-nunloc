@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.3 — 2026-12-14
+
+- 收录真机抓到的上游响应作为测试夹具：`tests/fixtures/models.captured.json`（200 时的真实 `/v1/models`）与 `health.captured.json`。
+- 新增契约回归用例：夹具里的能力位必须映射成 `toolcall` / `reasoning` / `capabilities.input.image`，且不得凭空长出 `limit` / `cost`（27 用例全绿）。
+
+## 0.1.2 — 2026-12-14
+
+- 新增 `scripts/live-check.mjs`：走插件自身的 transport + relay 打真机，输出 `/models` 状态与 SSE 帧数，并用专用退出码 `2` 区分「站点对本机 IP 回 302」。
+- README 补安装顺序：`plugin add` → `plugin login` → `provider on`（先登录才会把 provider 条目写进 `providers.json`）。
+
 ## 0.1.1 — 2026-12-14
 
 - 传输层换为 `node:https` 直连 keep-alive Agent（`src/transport.mjs`）。宿主 Bun 在启动时固化 `HTTPS_PROXY`，该代理出口会被本站回 `302 → google.com`，真机 `provider test` 因此 502；改成直连后握手只付一次，后续请求复用连接。

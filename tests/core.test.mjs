@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { baseOf, keyOf, loginRecord, importCustom, storedAccount } from '../src/auth.mjs';
 import { modelEntry, fallbackModels, createCatalog } from '../src/catalog.mjs';
 import { NunLocPlugin } from '../index.mjs';
+import { createDirectFetch } from '../src/transport.mjs';
 const base = 'https://api.nun.loc.cc/test-prefix/v1';
 const auth = { type: 'api', key: 'fixture-key', metadata: { baseURL: base } };
 
@@ -56,6 +57,12 @@ test('catalog failure short-caches fallback', async () => {
   const catalog = createCatalog(async () => { count++; return new Response('', { status: 302, headers: { location: 'https://www.google.com/' } }); });
   const a = await catalog(auth); await catalog(auth);
   assert.equal(count, 1); assert.equal(a[Symbol.for('magpie.fellBack')], true);
+});
+test('transport refuses plain http and honours pre-aborted signals', async () => {
+  const direct = createDirectFetch({ timeoutMs: 1000 });
+  await assert.rejects(() => direct('http://api.nun.loc.cc/x/v1/models'), /only https/);
+  const ac = new AbortController(); ac.abort();
+  await assert.rejects(() => direct('https://api.nun.loc.cc/x/v1/models', { signal: ac.signal }), /abort/i);
 });
 test('factory registers models before sign-in and loader guards missing credentials', async () => {
   const p = await NunLocPlugin(null, { fetch: async () => { throw Error('unexpected upstream'); } });

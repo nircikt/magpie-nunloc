@@ -2,10 +2,16 @@ import { NAME, PROVIDER, SDK, SITE, UNCONFIGURED, credentials, loginRecord, impo
 import { createCatalog, fallbackModels } from './src/catalog.mjs';
 import { createRelay } from './src/relay.mjs';
 import { createPanel } from './src/panel.mjs';
+import { createDirectFetch } from './src/transport.mjs';
 
 export const NunLocPlugin = async (input = {}, options = {}) => {
   input ??= {}; options ??= {};
-  const fetchImpl = typeof options.fetch === 'function' ? options.fetch : globalThis.fetch;
+  const hostFetch = typeof options.fetch === 'function' ? options.fetch : globalThis.fetch;
+  // The host starts Bun with HTTPS_PROXY fixed at startup, which this vendor answers with a
+  // decoy redirect; a direct keep-alive https transport is both correct and the fastest path.
+  const fetchImpl = options.direct === false || options.proxy === 'host'
+    ? hostFetch
+    : createDirectFetch({ timeoutMs: Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 30000 });
   const directory = configDirectory(input);
   const catalog = createCatalog(fetchImpl, options);
   const panel = createPanel({ fetchImpl, resolveAuth: account => storedAccount(directory, account) });

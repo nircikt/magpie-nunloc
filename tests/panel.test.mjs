@@ -42,10 +42,13 @@ test('panel 401 is session_required and never marks the API key expired', async 
   assert.match(u.error, /面板会话/)
 })
 
-test('decoy redirect is reported, not followed', async () => {
-  const p = panel(async () => new Response(null, { status: 302, headers: { location: 'https://www.google.com/' } }))
-  const r = await p.tools.nunloc_account.execute({})
-  assert.equal(r.ok, false); assert.equal(r.code, 'session_required')
+test('a decoy redirect is named as site lockdown, a login redirect as session loss', async () => {
+  const blocked = panel(async () => new Response(null, { status: 302, headers: { location: 'https://www.google.com/' } }))
+  const r1 = await blocked.tools.nunloc_account.execute({})
+  assert.equal(r1.ok, false); assert.equal(r1.code, 'site_blocked'); assert.match(r1.message, /与 Cookie 无关/)
+  const login = panel(async () => new Response(null, { status: 302, headers: { location: '/login' } }))
+  const r2 = await login.tools.nunloc_account.execute({})
+  assert.equal(r2.ok, false); assert.equal(r2.code, 'session_required')
 })
 
 test('tools return redacted data and validated query ranges', async () => {

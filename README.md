@@ -30,7 +30,7 @@ magpie provider test nunloc
 
 ## 为什么性能好
 
-- **单跳直连、不走系统代理**：本站在代理出口会被回 `302 → google.com`（实测），插件用宿主注入的 fetch 直接建连，并按协议保留 keep-alive；实测同一条连接第二次请求省掉约 0.4 s 的 TLS 握手。
+- **单跳直连、keep-alive 复用**：用 `node:https` 自建连接池（`maxSockets: 4`），不受宿主 Bun 启动时固定代理影响；实测同一份传输层对同一供应商的第二次请求 223 ms → 56 ms（省掉 TLS 握手）。
 - **SSE 帧级透传**：不聚合、不改写正文，拿到响应头即刻返回流；只额外挂空闲看门狗。
 - **目录缓存**：模型目录成功缓存 10 分钟、失败 30 秒，同 Key 并发请求单飞合并。
 - **绝不自动重试计费请求**：`POST /chat/completions` 只发一次。
@@ -39,7 +39,8 @@ magpie provider test nunloc
 
 | 上游 | 插件返回 | 说明 |
 |---|---|---|
-| `302` 跳转（含 `→ google.com`） | `502 upstream_redirect` + `x-magpie-sign-in: kept` | 不跟随、不重试；这是站点对未授权/风控请求的常见应答 |
+| `302` 跳到站外（典型 `→ https://www.google.com/`） | `502 upstream_blocked` + `kept` | 站点自身维护/风控对所有请求的应答，与账号、Key 无关；不跟随、不重试 |
+| `302/307` 跳到站内 | `502 upstream_redirect` + `kept` | 同样不跟随；多见于面板会话过期 |
 | `401` / `403` | `401 sign_in_expired` + `kept` | 提示检查 Key 与前缀，不直接打死账号 |
 | `429` | 原样 `429` + `Retry-After` | 交由 magpie 换号/退避 |
 | `200` 但正文带 `error` | 按文案分类为 401 / 429 / 400 | 防「错误被当成功」 |
@@ -82,6 +83,6 @@ $env:NUNLOC_KEY='om-…'; $env:NUNLOC_BASE='https://api.nun.loc.cc/<前缀>/v1'
 node scripts/live-check.mjs
 ```
 
-退出码：`0` 正常 · `2` 站点正在对本机 IP 回 `302 → google.com`（反滥用窗口，停手等恢复）· `3` 缺凭据 · `1` 其他失败。
+退出码：`0` 正常 · `2` 站点正在回 `302 → google.com`（站点维护/风控；实测同一时刻国内直连与海外代理出口都被回 302，属站点侧，停手等恢复）· `3` 缺凭据 · `1` 其他失败。
 
 MIT.

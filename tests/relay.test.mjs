@@ -62,11 +62,20 @@ test('strips inbound credentials, forces Bearer, keeps content-type, no redirect
   assert.equal(rec.state.init.headers['content-length'], String(Buffer.byteLength(JSON.stringify({ model: 'Apex Atlas', messages: [] }))))
 })
 
-test('decoy redirect becomes 502 kept, never followed', async () => {
+test('a decoy redirect to a foreign host is named as the site-wide lockdown', async () => {
   const relay = make(async () => new Response(null, { status: 302, headers: { location: 'https://www.google.com/' } }))
   const res = await relay(`${base}/models`)
   assert.equal(res.status, 502)
   assert.equal(res.headers.get('x-magpie-sign-in'), 'kept')
+  const body = await res.json()
+  assert.equal(body.error.code, 'upstream_blocked')
+  assert.match(body.error.message, /与账号和 Key 无关/)
+})
+
+test('a same-origin redirect stays a plain upstream_redirect', async () => {
+  const relay = make(async () => new Response(null, { status: 307, headers: { location: 'https://api.nun.loc.cc/abcdef0123456789/v1/models' } }))
+  const res = await relay(`${base}/models`)
+  assert.equal(res.status, 502)
   assert.equal((await res.json()).error.code, 'upstream_redirect')
 })
 

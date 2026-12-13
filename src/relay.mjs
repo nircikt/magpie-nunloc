@@ -76,8 +76,17 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
 
     const status = res.status
     if (status >= 300 && status < 400) {
+      const location = res.headers.get('location') || ''
       await res.body?.cancel().catch?.(() => {})
       outer?.removeEventListener?.('abort', onOuterAbort)
+      // The vendor answers abusive/maintenance traffic with a redirect to an unrelated host
+      // (https://www.google.com/). Naming that explicitly keeps the diagnosis honest: it is the
+      // site's own lockdown, not this account's key.
+      let foreign = false
+      try { foreign = !!location && new URL(location, url).origin !== base.origin } catch { foreign = !!location }
+      if (foreign) {
+        return fail(502, 'upstream_blocked', `NunLoc 站点当前对所有请求回 ${status} 跳转（location: ${location.slice(0, 80)}）——站点自身维护或风控拦截，与账号和 Key 无关；稍后重试即可`, { 'x-magpie-sign-in': 'kept' })
+      }
       return fail(502, 'upstream_redirect', `上游返回 ${status} 跳转，未跟随（可能是风控或无权限）`, { 'x-magpie-sign-in': 'kept' })
     }
     if (status === 401 || status === 403) {

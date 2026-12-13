@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5 — 2026-12-14
+
+- 302 诱饵页现在被单独识别：`code: upstream_blocked` / `site_blocked`，提示词明确「站点自身维护或风控，与账号和 Key 无关」；指向站内的正常跳转仍是 `upstream_redirect` / `session_required`（不再把两种情况混为一谈）。
+- 面板助手与 `nunloc_health` 工具共用同一个 `Location` 判定函数（相对地址按站内处理）。
+
 ## 0.1.4 — 2026-12-14
 
 - 反代支持二进制响应（`audio/speech`、图片字节、`application/octet-stream`）：直接透传字节流，不再经 utf8 解码（旧实现会把音频流解成乱码）。

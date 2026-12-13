@@ -1,6 +1,6 @@
 {
   "name": "magpie-nunloc",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -15,6 +15,6 @@
     "icon": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2318181b'/%3E%3Cpath d='M18 46V18h7l14 22V18h7v28h-7L25 24v22z' fill='%23facc15'/%3E%3C/svg%3E",
     "providers": { "nunloc": { "id": "nunloc", "name": "NunLoc", "website": "https://nun.loc.cc" } },
     "maxConcurrency": 1,
-    "options": { "timeoutMs": 30000, "idleMs": 60000 }
+    "options": { "timeoutMs": 30000, "idleMs": 60000, "maxBytes": 33554432 }
   }
 }

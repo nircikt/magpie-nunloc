@@ -42,10 +42,24 @@ test('panel 401 is session_required and never marks the API key expired', async 
   assert.match(u.error, /面板会话/)
 })
 
-test('a decoy redirect is named as site lockdown, a login redirect as session loss', async () => {
-  const blocked = panel(async () => new Response(null, { status: 302, headers: { location: 'https://www.google.com/' } }))
-  const r1 = await blocked.tools.nunloc_account.execute({})
-  assert.equal(r1.ok, false); assert.equal(r1.code, 'site_blocked'); assert.match(r1.message, /与 Cookie 无关/)
+test('a cached panel error stays an error, including across usage and tool calls', async () => {
+  let hits = 0
+  const p = panel(async () => { hits++; return json({}, 401) })
+  const first = await p.tools.nunloc_account.execute({})
+  assert.equal(first.code, 'session_required')
+  assert.deepEqual(await p.tools.nunloc_account.execute({}), first)
+  assert.equal((await p.usage(auth)).signIn, 'kept')
+  assert.equal(hits, 3, 'each error path must be fetched again; failed reads are not cached')
+})
+
+test('cross-origin redirects omit destination and cause, login remains distinct', async () => {
+  const blocked = panel(async () => new Response('unused', { status: 302, headers: { location: 'https://example.org/private-redirect?state=fixture' } }))
+  for (const tool of [blocked.tools.nunloc_account, blocked.tools.nunloc_health]) {
+    const r1 = await tool.execute({})
+    assert.equal(r1.ok, false); assert.equal(r1.code, 'site_blocked')
+    assert.match(r1.message, /302.*跨域/)
+    assert.doesNotMatch(r1.message, /example.org|private-redirect|fixture|所有请求|无关/)
+  }
   const login = panel(async () => new Response(null, { status: 302, headers: { location: '/login' } }))
   const r2 = await login.tools.nunloc_account.execute({})
   assert.equal(r2.ok, false); assert.equal(r2.code, 'session_required')

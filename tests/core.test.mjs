@@ -16,6 +16,13 @@ test('base URL strictly bound to vendor, no credentials/query/other hosts', () =
   assert.equal(baseOf(base + '/'), base);
   for (const s of ['', 'https://evil.test/p/v1', 'http://api.nun.loc.cc/p/v1', 'https://api.nun.loc.cc/v1', base + '?secret=x', 'https://u:p@api.nun.loc.cc/p/v1']) assert.throws(() => baseOf(s));
 });
+test('the plugin loader enforces a configured response limit', async () => {
+  const plugin = await NunLocPlugin({}, { direct: false, maxBytes: 4, fetch: async () => Response.json({ data: [] }) });
+  const loader = await plugin.auth.loader(async () => auth);
+  const res = await loader.fetch(`${base}/models`);
+  assert.equal(res.status, 502);
+  assert.equal((await res.json()).error.code, 'upstream_too_large');
+});
 test('login credentials top level and cookie metadata', () => {
   const r = loginRecord({ baseURL: base, key: 'Bearer fixture-key', cookie: 'session=fixture' });
   assert.equal(r.type, 'success'); assert.equal(r.key, 'fixture-key');

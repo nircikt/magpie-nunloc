@@ -1,8 +1,15 @@
 # Changelog
 
+## 0.1.6 — 2026-12-14
+
+- 302 诊断只描述当前响应：站外 `Location` → `upstream_blocked` / `site_blocked`，不推断全站故障、IP 封禁或账号状态；错误文本不回显 Location（防泄漏查询参数）。站内登录跳转 → `session_required`，其它站内重定向 → `panel_redirect`。
+- 面板失败请求不再负缓存为 `null`；相同账号接着查询时，缓存命中失败结果曾被包装成 `{ok:true, account:null}`，现改为只缓存成功读取。
+- `live-check.mjs` 仅在 models 200 且有模型时发起一次聊天；仅有效 SSE 正文+`[DONE]` 且无错误帧通过，补充分片/EOF/超时/体积/错误信封测试。
+- 修复 `maxBytes` 选项未从插件工厂传到 relay 的断链；自动化回归覆盖完整 loader→relay。
+
 ## 0.1.5 — 2026-12-14
 
-- 302 诱饵页现在被单独识别：`code: upstream_blocked` / `site_blocked`，提示词明确「站点自身维护或风控，与账号和 Key 无关」；指向站内的正常跳转仍是 `upstream_redirect` / `session_required`（不再把两种情况混为一谈）。
+- 当时曾将站外 302 描述为站点自身维护/风控；该归因已在 0.1.6 更正为仅描述本次响应的跨域跳转，不推断全站、IP 或账号状态。
 - 面板助手与 `nunloc_health` 工具共用同一个 `Location` 判定函数（相对地址按站内处理）。
 
 ## 0.1.4 — 2026-12-14
@@ -25,7 +32,7 @@
 
 ## 0.1.1 — 2026-12-14
 
-- 传输层换为 `node:https` 直连 keep-alive Agent（`src/transport.mjs`）。宿主 Bun 在启动时固化 `HTTPS_PROXY`，该代理出口会被本站回 `302 → google.com`，真机 `provider test` 因此 502；改成直连后握手只付一次，后续请求复用连接。
+- 传输层换为 `node:https` 直连 keep-alive Agent（`src/transport.mjs`），避免 Bun 启动时固定代理行为；握手只付一次，后续请求复用连接。早期将 302 归因于代理出口的说法已于 0.1.6 更正。
 - 新增 `direct:false` / `proxy:"host"` 选项，需要走宿主代理的网络环境可切回。
 - 新增传输层守卫用例：拒绝非 https、预取消信号。
 

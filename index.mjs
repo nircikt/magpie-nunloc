@@ -7,8 +7,7 @@ import { createDirectFetch } from './src/transport.mjs';
 export const NunLocPlugin = async (input = {}, options = {}) => {
   input ??= {}; options ??= {};
   const hostFetch = typeof options.fetch === 'function' ? options.fetch : globalThis.fetch;
-  // The host starts Bun with HTTPS_PROXY fixed at startup, which this vendor answers with a
-  // decoy redirect; a direct keep-alive https transport is both correct and the fastest path.
+  // Bun fixes HTTPS_PROXY at startup; use the direct keep-alive transport unless explicitly opted out.
   const fetchImpl = options.direct === false || options.proxy === 'host'
     ? hostFetch
     : createDirectFetch({ timeoutMs: Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 30000 });
@@ -53,7 +52,7 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
         catch {
           return { baseURL: UNCONFIGURED, fetch: async () => Response.json({ error: { code: 'sign_in_required', message: '请配置 NunLoc API Key 与连接地址' } }, { status: 401, headers: { 'x-magpie-sign-in': 'kept' } }) };
         }
-        return { baseURL: c.baseURL, apiKey: c.key, fetch: createRelay({ fetchImpl, ...c, timeoutMs: options.timeoutMs, idleMs: options.idleMs }) };
+        return { baseURL: c.baseURL, apiKey: c.key, fetch: createRelay({ fetchImpl, ...c, timeoutMs: options.timeoutMs, idleMs: options.idleMs, maxBytes: options.maxBytes }) };
       },
       async usage(getAuth, provider, context = {}) {
         try { return await panel.usage(await getAuth(), context ?? {}); }

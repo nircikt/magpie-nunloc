@@ -31,8 +31,10 @@ async function scan(dir) {
     assert.ok(!text.includes(String.fromCharCode(65533)), `replacement char: ${path}`);
     assert.ok(!/[A-Z]:\\(?:Users|DSH)/i.test(text), `local absolute path: ${path}`);
     assert.ok(!/om-[a-f0-9]{24,}/i.test(text), `possible credential: ${path}`);
-    const privatePrefix = ['cbdb07d3', 'ddb5', 'ad2a'].join('')
-    assert.ok(!text.includes(privatePrefix), `private endpoint: ${path}`);
+    const endpoints = text.matchAll(/api\.nun\.loc\.cc\/([a-f0-9]{16})\/v1/gi);
+    for (const [, prefix] of endpoints) {
+      assert.ok(item.name.endsWith('.test.mjs') && prefix === 'abcdef0123456789', `private endpoint: ${path}`);
+    }
   }
 }
 await scan(root);

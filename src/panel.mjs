@@ -3,10 +3,21 @@ import { createHash } from 'node:crypto'
 const SITE = 'https://nun.loc.cc'
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36'
 
-/** True when a Location header leaves the site: our clue that the vendor is redirecting everyone away. */
-function foreignLocation(location) {
-  if (!location) return false
-  try { return new URL(location, SITE).origin !== new URL(SITE).origin } catch { return true }
+async function checkResponse(res, path) {
+  if (res.ok) return
+  await res.body?.cancel().catch(() => {})
+  const status = res.status
+  const error = (code, message) => Object.assign(new Error(message), { code, status })
+  if (status >= 300 && status < 400) {
+    const location = res.headers.get('location')
+    let target
+    try { if (location) target = new URL(location, SITE + path) } catch {}
+    if (target && target.origin !== SITE) throw error('site_blocked', `NunLoc 本次请求收到 HTTP ${status} 跨域跳转，已停止转发。`)
+    if (path !== '/api/health' && /^\/login\/?$/.test(target?.pathname)) throw error('session_required', '面板跳转到登录页，请检查面板会话')
+    throw error('panel_redirect', `面板返回 HTTP ${status} 跳转，已停止转发。`)
+  }
+  if (path !== '/api/health' && (status === 401 || status === 403)) throw error('session_required', `面板会话或权限需检查（HTTP ${status}）`)
+  throw error('panel_http', `面板返回 HTTP ${status}`)
 }
 const STRIP = new Set(['key', 'apikey', 'api_key', 'secret', 'cookie', 'cookieheader', 'set-cookie', 'token', 'access_token', 'refresh_token', 'password', 'passwd', 'pass', 'session', 'sessionid', 'csrf', 'csrftoken', 'authorization', 'credential', 'credentials', 'private_key'])
 const isSensitive = (k) => STRIP.has(k.toLowerCase()) || /_(key|secret|token|password|passwd|session)$/i.test(k)
@@ -75,13 +86,7 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
           signal: controller.signal,
           headers: { accept: 'application/json', cookie, 'user-agent': UA, 'accept-encoding': 'identity' },
         })
-        if (res.status >= 300 && res.status < 400) {
-          const location = res.headers.get('location') || ''
-          if (foreignLocation(location)) throw Object.assign(new Error(`站点当前对所有请求回 ${res.status} 跳转（${location.slice(0, 60)}）：站点维护或风控，与 Cookie 无关`), { code: 'site_blocked', status: res.status })
-          throw Object.assign(new Error('面板跳转了登录页（会话可能失效）'), { code: 'session_required', status: 302 })
-        }
-        if (res.status === 401 || res.status === 403) throw Object.assign(new Error('面板会话已过期，请重新导入 Cookie'), { code: 'session_required', status: res.status })
-        if (!res.ok) throw Object.assign(new Error(`面板返回 ${res.status}`), { code: 'panel_http', status: res.status })
+        await checkResponse(res, path)
         const text = await res.text()
         if (text.length > MAX_BYTES) throw Object.assign(new Error('面板响应过大'), { code: 'panel_too_large' })
         value = JSON.parse(text)
@@ -89,7 +94,6 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
         if (cache.size > 64) cache.delete(cache.keys().next().value)
         return value
       } catch (err) {
-        cache.set(id, { value: null, until: Date.now() + 5000 })
         throw err
       } finally {
         clearTimeout(timer)
@@ -134,11 +138,7 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
         async execute(_args = {}, ctx = {}) {
           return guard(async () => {
             const res = await fetchImpl(`${SITE}/api/health`, { redirect: 'manual', signal: ctx?.abort, headers: { accept: 'application/json', 'user-agent': UA } })
-            if (res.status >= 300 && res.status < 400) {
-              const location = res.headers.get('location') || ''
-              if (foreignLocation(location)) throw Object.assign(new Error(`站点当前对所有请求回 ${res.status} 跳转（${location.slice(0, 60)}）：站点维护或风控，与账号无关`), { code: 'site_blocked' })
-            }
-            if (!res.ok) throw Object.assign(new Error(`健康检查返回 ${res.status}`), { code: 'panel_http' })
+            await checkResponse(res, '/api/health')
             return { ok: true, health: await res.json() }
           })
         },

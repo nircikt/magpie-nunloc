@@ -39,8 +39,9 @@ magpie provider test nunloc
 
 | 上游 | 插件返回 | 说明 |
 |---|---|---|
-| `302` 跳到站外（典型 `→ https://www.google.com/`） | `502 upstream_blocked` + `kept` | 站点自身维护/风控对所有请求的应答，与账号、Key 无关；不跟随、不重试 |
-| `302/307` 跳到站内 | `502 upstream_redirect` + `kept` | 同样不跟随；多见于面板会话过期 |
+| `302/307` 跳到站外 | `502 upstream_blocked` + `kept` | 仅标记本次响应的跨域跳转；不回显 Location、不跟随、不推断全站/IP/账号状态 |
+| `302/307` 跳到站内 | `502 upstream_redirect` + `kept` | 仅标记本次响应的站内跳转；不跟随 |
+| 面板跳转到 `/login` | `session_required` | 面板会话需检查；API Key 保持不变 |
 | `401` / `403` | `401 sign_in_expired` + `kept` | 提示检查 Key 与前缀，不直接打死账号 |
 | `429` | 原样 `429` + `Retry-After` | 交由 magpie 换号/退避 |
 | `200` 但正文带 `error` | 按文案分类为 401 / 429 / 400 | 防「错误被当成功」 |
@@ -62,12 +63,13 @@ magpie provider test nunloc
 
 ## 选项
 
-`magpie plugin options nunloc '{"timeoutMs":30000,"idleMs":60000}'`
+`magpie plugin options nunloc '{"timeoutMs":30000,"idleMs":60000,"maxBytes":33554432}'`
 
 | 键 | 默认 | 含义 |
 |---|---|---|
 | `timeoutMs` | 30000 | 首字节超时 |
 | `idleMs` | 60000 | 流式空闲看门狗 |
+| `maxBytes` | 33554432（32 MiB） | 非流式上游响应最大字节数；超出后中止并报错，不返回截断正文 |
 
 ## 开发
 
@@ -83,6 +85,6 @@ $env:NUNLOC_KEY='om-…'; $env:NUNLOC_BASE='https://api.nun.loc.cc/<前缀>/v1'
 node scripts/live-check.mjs
 ```
 
-退出码：`0` 正常 · `2` 站点正在回 `302 → google.com`（站点维护/风控；实测同一时刻国内直连与海外代理出口都被回 302，属站点侧，停手等恢复）· `3` 缺凭据 · `1` 其他失败。
+退出码：`0` models + chat SSE 全链路通过 · `2` 上游本次请求发生 302/其它重定向（不据此推断全站或 IP 状态）· `3` 凭据/连接地址缺失或格式错误 · `1` 其它失败。只在 models 返回 200 且包含 `Apex Atlas` 时发起一次 chat 请求；仅有可见内容帧、无错误事件并收到 `[DONE]` 才通过。每次运行最多一次非幂等 chat POST，不自动重试；输出只包含阶段、状态和错误类别，不输出 Key、URL 或上游正文。
 
 MIT.

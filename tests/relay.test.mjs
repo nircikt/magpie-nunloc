@@ -62,14 +62,15 @@ test('strips inbound credentials, forces Bearer, keeps content-type, no redirect
   assert.equal(rec.state.init.headers['content-length'], String(Buffer.byteLength(JSON.stringify({ model: 'Apex Atlas', messages: [] }))))
 })
 
-test('a decoy redirect to a foreign host is named as the site-wide lockdown', async () => {
-  const relay = make(async () => new Response(null, { status: 302, headers: { location: 'https://www.google.com/' } }))
+test('cross-origin redirects do not echo their location or infer an outage', async () => {
+  const relay = make(async () => new Response(null, { status: 302, headers: { location: 'https://example.org/private-redirect?state=fixture' } }))
   const res = await relay(`${base}/models`)
   assert.equal(res.status, 502)
   assert.equal(res.headers.get('x-magpie-sign-in'), 'kept')
   const body = await res.json()
   assert.equal(body.error.code, 'upstream_blocked')
-  assert.match(body.error.message, /与账号和 Key 无关/)
+  assert.match(body.error.message, /302.*跨域/)
+  assert.doesNotMatch(body.error.message, /example.org|private-redirect|fixture|所有请求|无关/)
 })
 
 test('a same-origin redirect stays a plain upstream_redirect', async () => {

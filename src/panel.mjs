@@ -49,7 +49,7 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
   const cache = new Map()
   const inflight = new Map()
 
-  async function get(path, cookie, { deadlineMs = 20000 } = {}) {
+  async function get(path, cookie, { deadlineMs = 20000, signal } = {}) {
     const id = createHash('sha256').update(`${cookie}\0${path}`).digest('hex')
     const hit = cache.get(id)
     if (hit && hit.until > Date.now()) return hit.value
@@ -57,6 +57,9 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new Error('deadline')), deadlineMs)
     timer.unref?.()
+    const onHostAbort = () => controller.abort(new Error('aborted'))
+    if (signal?.aborted) controller.abort(new Error('aborted'))
+    else signal?.addEventListener?.('abort', onHostAbort, { once: true })
     const job = (async () => {
       let value
       try {
@@ -80,6 +83,7 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
         throw err
       } finally {
         clearTimeout(timer)
+        signal?.removeEventListener?.('abort', onHostAbort)
         inflight.delete(id)
       }
     })()
@@ -105,9 +109,9 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
       const cookie = cookieOf(auth)
       if (!cookie) return { plan: 'NunLoc', windows: [], error: '未导入面板 Cookie：只能聊天，余额与日志需在登录时附带面板 Cookie', signIn: 'kept' }
       try {
-        const me = await get('/api/me', cookie, { deadlineMs: Number.isFinite(ctx.timeoutMs) && ctx.timeoutMs > 0 ? ctx.timeoutMs : 20000 })
+        const me = await get('/api/me', cookie, { deadlineMs: Number.isFinite(ctx.timeoutMs) && ctx.timeoutMs > 0 ? ctx.timeoutMs : 20000, signal: ctx.signal })
         const { windows } = windowsOf(me)
-        return { plan: 'NunLoc', user: me?.user?.name ?? me?.user?.username, windows, ...(Number.isFinite(me?.used?.value) ? {} : {}) }
+        return { plan: 'NunLoc', user: me?.user?.name ?? me?.user?.username, windows }
       } catch (err) {
         return { plan: 'NunLoc', windows: [], error: String(err?.message ?? err).slice(0, 200), ...(err?.code === 'session_required' ? { signIn: 'kept' } : {}) }
       }
@@ -117,9 +121,9 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
         name: 'NunLoc 站点状态',
         description: '读取 nun.loc.cc 的公开健康信息（版本、登录方式开关），不需要登录。',
         args: args(),
-        async execute() {
+        async execute(_args = {}, ctx = {}) {
           return guard(async () => {
-            const res = await fetchImpl(`${SITE}/api/health`, { redirect: 'manual', headers: { accept: 'application/json', 'user-agent': UA } })
+            const res = await fetchImpl(`${SITE}/api/health`, { redirect: 'manual', signal: ctx?.abort, headers: { accept: 'application/json', 'user-agent': UA } })
             if (!res.ok) throw Object.assign(new Error(`健康检查返回 ${res.status}`), { code: 'panel_http' })
             return { ok: true, health: await res.json() }
           })
@@ -129,26 +133,26 @@ export function createPanel({ fetchImpl, resolveAuth } = {}) {
         name: 'NunLoc 账号与余额',
         description: '读取当前面板账号、余额、已用余额、请求统计与连接地址（需面板 Cookie）。',
         args: args(),
-        async execute({ account } = {}) { return guard(async () => ({ ok: true, account: redact(await call('/api/me', account)) })) },
+        async execute({ account } = {}, ctx = {}) { return guard(async () => ({ ok: true, account: redact(await call('/api/me', account, { signal: ctx?.abort })) })) },
       },
       nunloc_dashboard: {
         name: 'NunLoc 用量看板',
         description: '读取请求趋势与模型分布（days: 7 或 30，默认 7）。',
         args: args({ days: { type: 'integer', enum: [7, 30], description: '统计天数' } }),
-        async execute({ account, days = 7 } = {}) {
+        async execute({ account, days = 7 } = {}, ctx = {}) {
           const d = days === 30 ? 30 : 7
-          return guard(async () => ({ ok: true, dashboard: redact(await call(`/api/dashboard?days=${d}`, account)) }))
+          return guard(async () => ({ ok: true, dashboard: redact(await call(`/api/dashboard?days=${d}`, account, { signal: ctx?.abort })) }))
         },
       },
       nunloc_logs: {
         name: 'NunLoc 调用日志',
         description: '分页读取调用日志（page 从 1 开始，size ≤ 100，days 为 0/7/30/90）。',
         args: args({ page: { type: 'integer', minimum: 1 }, size: { type: 'integer', minimum: 1, maximum: 100 }, days: { type: 'integer', enum: [0, 7, 30, 90] } }),
-        async execute({ account, page = 1, size = 20, days = 7 } = {}) {
+        async execute({ account, page = 1, size = 20, days = 7 } = {}, ctx = {}) {
           const p = Math.max(1, Math.min(10000, Number.isFinite(page) ? Math.trunc(page) : 1))
           const s = Math.max(1, Math.min(100, Number.isFinite(size) ? Math.trunc(size) : 20))
           const d = [0, 7, 30, 90].includes(days) ? days : 7
-          return guard(async () => ({ ok: true, logs: redact(await call(`/api/logs?page=${p}&size=${s}&days=${d}`, account)) }))
+          return guard(async () => ({ ok: true, logs: redact(await call(`/api/logs?page=${p}&size=${s}&days=${d}`, account, { signal: ctx?.abort })) }))
         },
       },
     },

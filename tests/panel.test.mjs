@@ -77,3 +77,23 @@ test('every tool declares a closed schema and an execute function', async () => 
     assert.equal(typeof tool.execute, 'function')
   }
 })
+
+test('host abort signal reaches the panel request (55s tool budget)', async () => {
+  let seen = null
+  const impl = async (url, init) => { seen = init.signal; return json({ user: { name: 'n' }, balance: { value: 1 } }) }
+  const dead = new AbortController()
+  dead.abort()
+  await panel(impl).tools.nunloc_account.execute({}, { abort: dead.signal })
+  assert.ok(seen, 'panel fetch must run'); assert.equal(seen.aborted, true, 'pre-aborted host signal must be forwarded')
+
+  const live = new AbortController()
+  let release
+  const slow = async (url, init) => { seen = init.signal; await new Promise(r => { release = r }); return json({ user: { name: 'n' } }) }
+  const pending = panel(slow).tools.nunloc_account.execute({}, { abort: live.signal })
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(seen.aborted, false, 'a live host signal must not abort the panel request')
+  live.abort()
+  assert.equal(seen.aborted, true, 'aborting the host signal must abort the in-flight panel request')
+  release()
+  await pending
+})

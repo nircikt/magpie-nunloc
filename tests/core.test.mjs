@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { baseOf, keyOf, loginRecord, importCustom, storedAccount } from '../src/auth.mjs';
 import { modelEntry, fallbackModels, createCatalog } from '../src/catalog.mjs';
 import { NunLocPlugin } from '../index.mjs';
-import { createDirectFetch } from '../src/transport.mjs';
+import { createDirectFetch, decodeBody } from '../src/transport.mjs';
+import { gzipSync } from 'node:zlib';
+import { Readable } from 'node:stream';
 const base = 'https://api.nun.loc.cc/test-prefix/v1';
 const auth = { type: 'api', key: 'fixture-key', metadata: { baseURL: base } };
 
@@ -76,6 +78,16 @@ test('captured vendor payload maps to the declared capabilities', async () => {
   const health = JSON.parse(await readFile(new URL('./fixtures/health.captured.json', import.meta.url), 'utf8'));
   assert.equal(health.ok, true);
   assert.equal(health.version, '2.0.0');
+});
+test('compressed vendor bodies are decoded and their frame headers dropped', async () => {
+  const gz = gzipSync(Buffer.from('{"data":[]}'));
+  const { stream, drop } = decodeBody(Readable.from([gz]), { 'content-encoding': 'gzip', 'content-length': String(gz.length) });
+  assert.deepEqual(drop, ['content-encoding', 'content-length']);
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+  assert.equal(Buffer.concat(chunks).toString('utf8'), '{"data":[]}');
+  const plain = decodeBody(Readable.from([Buffer.from('x')]), { 'content-encoding': 'identity' });
+  assert.deepEqual(plain.drop, []);
 });
 test('transport refuses plain http and honours pre-aborted signals', async () => {
   const direct = createDirectFetch({ timeoutMs: 1000 });

@@ -14,6 +14,33 @@ const recorder = (response) => {
   return { impl, state }
 }
 
+test('binary bodies are delivered byte-exact, never through the utf8 decoder', async () => {
+  const bytes = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0xff, 0xfe, 0x80])
+  const relay = make(async () => new Response(bytes, { status: 200, headers: { 'content-type': 'audio/mpeg' } }))
+  const res = await relay(`${base}/audio/speech`, { method: 'POST', body: JSON.stringify({ input: 'hi' }) })
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('content-type'), 'audio/mpeg')
+  const out = new Uint8Array(await res.arrayBuffer())
+  assert.deepEqual([...out], [...bytes])
+})
+
+test('an oversized upstream body fails loudly instead of returning a truncated 200', async () => {
+  const big = JSON.stringify({ data: 'x'.repeat(4096) })
+  const relay = make(async () => new Response(big, { status: 200, headers: { 'content-type': 'application/json' } }), { maxBytes: 1024 })
+  const res = await relay(`${base}/models`)
+  assert.equal(res.status, 502)
+  const body = await res.json()
+  assert.equal(body.error.code, 'upstream_too_large')
+  assert.equal(body.error.message.includes('1024'), true)
+})
+
+test('successful responses forward rate-limit hints and request ids', async () => {
+  const relay = make(async () => okJson({ data: [] }, 200, { 'retry-after': '9', 'x-request-id': 'req_1' }))
+  const res = await relay(`${base}/models`)
+  assert.equal(res.headers.get('retry-after'), '9')
+  assert.equal(res.headers.get('x-request-id'), 'req_1')
+})
+
 test('rejects foreign origin, foreign prefix and unsupported endpoints', async () => {
   const relay = make(async () => { throw new Error('must not be called') })
   assert.equal((await relay('https://evil.test/abcdef0123456789/v1/models')).status, 400)

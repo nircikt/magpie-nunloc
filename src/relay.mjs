@@ -1,5 +1,3 @@
-import { createHash } from 'node:crypto'
-
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36'
 const GET_PATHS = /^\/(models(\/[\w.:-]+)?|health)$/
 const POST_PATHS = /^\/(chat\/completions|responses|embeddings|completions|images\/generations|audio\/(speech|transcriptions))$/
@@ -14,7 +12,6 @@ const json = (body, status, extra = {}) => new Response(JSON.stringify(body), {
 })
 const fail = (status, code, message, extra = {}) => json({ error: { message, type: 'api_error', code, status } }, status, extra)
 const abortError = (signal) => Object.assign(new Error('aborted'), { name: 'AbortError', signal })
-const sleep = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.() })
 
 function headersOf(input, init) {
   const out = {}
@@ -32,7 +29,7 @@ function headersOf(input, init) {
  * Transport for the NunLoc relay: one HTTPS hop, no proxy, redirects never followed,
  * POST never retried, SSE passed through frame by frame with an idle watchdog.
  */
-export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs = 60000 } = {}) {
+export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs = 60000, maxBytes = 32 * 1024 * 1024 } = {}) {
   if (typeof fetchImpl !== 'function') throw new Error('fetchImpl required')
   const base = new URL(baseURL)
   if (base.protocol !== 'https:') throw new Error('baseURL must be https')
@@ -97,6 +94,10 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
 
     const type = (res.headers.get('content-type') || '').toLowerCase()
     const keep = { 'content-type': res.headers.get('content-type') || 'application/json' }
+    for (const name of ['retry-after', 'x-request-id', 'x-ratelimit-remaining-requests', 'x-ratelimit-remaining-tokens']) {
+      const value = res.headers.get(name)
+      if (value) keep[name] = value
+    }
     if (status === 204 || res.body == null) {
       outer?.removeEventListener?.('abort', onOuterAbort)
       return new Response(null, { status, headers: keep })
@@ -130,7 +131,15 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
       return new Response(stream, { status, headers: keep })
     }
 
+    // Binary payloads (audio/speech, image bytes, files) must never pass through the utf8
+    // decoder below: stream them untouched so the bytes the vendor sent are the bytes delivered.
+    if (/^(audio|image|video)\//.test(type) || /^application\/(octet-stream|pdf|zip)/.test(type)) {
+      const stream = res.body
+      return new Response(stream, { status, headers: keep })
+    }
+
     let text
+    let overflow = false
     try {
       const chunks = []
       let size = 0
@@ -138,7 +147,11 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
       for (;;) {
         const { done: end, value } = await reader.read()
         if (end) break
-        if (value?.byteLength) { size += value.byteLength; if (size > 32 * 1024 * 1024) { await reader.cancel(); break } chunks.push(value) }
+        if (value?.byteLength) {
+          size += value.byteLength
+          if (size > maxBytes) { overflow = true; await reader.cancel(); break }
+          chunks.push(value)
+        }
       }
       text = Buffer.concat(chunks).toString('utf8')
     } catch (err) {
@@ -146,6 +159,7 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
       if (outer?.aborted) return fail(499, 'cancelled', '请求已取消')
       return fail(504, 'timeout', '读取上游响应超时')
     } finally { outer?.removeEventListener?.('abort', onOuterAbort) }
+    if (overflow) return fail(502, 'upstream_too_large', `上游响应超过 ${maxBytes} 字节上限，已中止（不返回截断内容）`)
 
     if (!type.includes('json') && !/^\s*[{[]/.test(text)) return new Response(text, { status, headers: keep })
     let parsed
@@ -161,6 +175,3 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
     return new Response(text, { status, headers: keep })
   }
 }
-
-export function fingerprint(key) { return createHash('sha256').update(String(key)).digest('hex').slice(0, 12) }
-export { sleep }

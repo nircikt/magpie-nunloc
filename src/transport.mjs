@@ -1,4 +1,5 @@
 import https from 'node:https'
+import zlib from 'node:zlib'
 import { Readable } from 'node:stream'
 
 /**
@@ -65,7 +66,11 @@ export function createDirectFetch({ timeoutMs = 30000 } = {}) {
           resolve(new Response(null, { status, headers: out }))
           return
         }
-        const stream = Readable.toWeb(res)
+        // We ask for identity, but a vendor that answers gzip/br anyway must still be readable:
+        // decode here and drop the now-wrong frame headers, or the SDK would see compressed bytes.
+        const { stream: decoded, drop } = decodeBody(res, res.headers)
+        for (const key of drop) out.delete(key)
+        const stream = Readable.toWeb(decoded)
         signal?.addEventListener('abort', () => { try { req.destroy(Object.assign(new Error('aborted'), { name: 'AbortError' })) } catch {} }, { once: true })
         resolve(new Response(stream, { status, headers: out }))
       })
@@ -79,3 +84,18 @@ export function createDirectFetch({ timeoutMs = 30000 } = {}) {
 }
 
 export function destroyTransport() { agent.destroy() }
+
+/**
+ * Decode a response body whose vendor ignored `accept-encoding: identity`.
+ * Returns the readable to expose plus the header keys that no longer describe it.
+ */
+export function decodeBody(stream, headers = {}) {
+  const enc = String(headers['content-encoding'] ?? '').toLowerCase().trim()
+  const decoder = enc === 'gzip' || enc === 'x-gzip' ? zlib.createGunzip()
+    : enc === 'deflate' ? zlib.createInflate()
+    : enc === 'br' ? zlib.createBrotliDecompress()
+    : null
+  if (!decoder) return { stream, drop: [] }
+  stream.on('error', err => decoder.destroy(err))
+  return { stream: stream.pipe(decoder), drop: ['content-encoding', 'content-length'] }
+}

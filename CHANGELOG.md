@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.4 — 2026-12-14
+
+- 反代支持二进制响应（`audio/speech`、图片字节、`application/octet-stream`）：直接透传字节流，不再经 utf8 解码（旧实现会把音频流解成乱码）。
+- 反代 JSON 体积上限可配置（`maxBytes`，默认 32 MiB）：超限返回 `502 upstream_too_large`，不再把截断内容当 200 交出去。
+- 成功响应补透传 `retry-after` / `x-request-id` / `x-ratelimit-*`，限流提示不再只在 429 时可见。
+- 传输层支持厂商无视 `accept-encoding: identity` 的压缩响应（gzip/deflate/br 自解，并删掉失效的 `content-encoding`/`content-length`）。
+- 工具把宿主的 55s `ctx.abort` 透传到面板请求；删掉 relay 里的死代码（`sleep`/`fingerprint`）。
+
 ## 0.1.3 — 2026-12-14
 
 - 收录真机抓到的上游响应作为测试夹具：`tests/fixtures/models.captured.json`（200 时的真实 `/v1/models`）与 `health.captured.json`。

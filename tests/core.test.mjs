@@ -1,0 +1,66 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { baseOf, keyOf, loginRecord, importCustom, storedAccount } from '../src/auth.mjs';
+import { modelEntry, fallbackModels, createCatalog } from '../src/catalog.mjs';
+import { NunLocPlugin } from '../index.mjs';
+const base = 'https://api.nun.loc.cc/test-prefix/v1';
+const auth = { type: 'api', key: 'fixture-key', metadata: { baseURL: base } };
+
+test('base URL strictly bound to vendor, no credentials/query/other hosts', () => {
+  assert.equal(baseOf(base + '/'), base);
+  for (const s of ['', 'https://evil.test/p/v1', 'http://api.nun.loc.cc/p/v1', 'https://api.nun.loc.cc/v1', base + '?secret=x', 'https://u:p@api.nun.loc.cc/p/v1']) assert.throws(() => baseOf(s));
+});
+test('login credentials top level and cookie metadata', () => {
+  const r = loginRecord({ baseURL: base, key: 'Bearer fixture-key', cookie: 'session=fixture' });
+  assert.equal(r.type, 'success'); assert.equal(r.key, 'fixture-key');
+  assert.equal(r.metadata.cookieHeader, 'session=fixture'); assert.equal(r.auth, undefined);
+  assert.throws(() => loginRecord({ baseURL: base, key: '' }));
+  assert.throws(() => loginRecord({ baseURL: base, key: 'abc\nInjected: x' }));
+  assert.equal(keyOf({ access: ' old ' }), 'old');
+});
+test('static and dynamic field spellings preserve capabilities without invented limits', () => {
+  const s = fallbackModels(base)['Apex Atlas'];
+  const d = fallbackModels(base, true)['Apex Atlas'];
+  assert.equal(s.tool_call, true); assert.equal(d.toolcall, true);
+  assert.equal(s.capabilities.input.image, true); assert.equal(s.capabilities.input.audio, false);
+  assert.equal(s.limit, undefined); assert.equal(s.cost, undefined); assert.equal(s.free, undefined);
+});
+test('catalog rejects poison ids and respects explicit modalities', () => {
+  for (const v of [null, {}, [], { id: '__proto__' }]) assert.equal(modelEntry(v), null);
+  const m = modelEntry({ id: 'new', modalities: { input: ['text'], output: ['audio'] }, supports_vision: true });
+  assert.equal(m.capabilities.input.image, false); assert.equal(m.capabilities.output.text, false);
+});
+test('local custom import is read-only and targeted', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nunloc-test-'));
+  try {
+    const text = JSON.stringify({ providers: [{ id: 'apex-atlas', chat: base, key: 'fixture' }] });
+    await writeFile(join(dir, 'providers.json'), text);
+    const r = await importCustom(dir); assert.equal(r.key, 'fixture'); assert.equal(r.metadata.baseURL, base);
+    await writeFile(join(dir, 'plugin-auth.json'), JSON.stringify({ nunloc: auth, other: { key: 'unrelated' } }));
+    assert.equal((await storedAccount(dir)).key, auth.key);
+    await assert.rejects(storedAccount(dir, 'other'));
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+test('catalog cache single flight and returned objects isolated', async () => {
+  let count = 0;
+  const catalog = createCatalog(async () => { count++; return Response.json({ data: [{ id: 'Apex Atlas', supports_function_calling: true }] }); });
+  const [a, b] = await Promise.all([catalog(auth), catalog(auth)]);
+  assert.equal(count, 1); a['Apex Atlas'].name = 'changed'; assert.notEqual(b['Apex Atlas'].name, 'changed');
+  await catalog(auth); assert.equal(count, 1);
+});
+test('catalog failure short-caches fallback', async () => {
+  let count = 0;
+  const catalog = createCatalog(async () => { count++; return new Response('', { status: 302, headers: { location: 'https://www.google.com/' } }); });
+  const a = await catalog(auth); await catalog(auth);
+  assert.equal(count, 1); assert.equal(a[Symbol.for('magpie.fellBack')], true);
+});
+test('factory registers models before sign-in and loader guards missing credentials', async () => {
+  const p = await NunLocPlugin(null, { fetch: async () => { throw Error('unexpected upstream'); } });
+  const cfg = {}; await p.config(cfg); assert.equal(cfg.provider.nunloc.models['Apex Atlas'].tool_call, true);
+  const loader = await p.auth.loader(async () => null); assert.equal((await loader.fetch(base)).status, 401);
+  assert.ok(p.tool); assert.equal(p.provider.id, 'nunloc');
+  const r = await p.auth.methods[0].authorize({ baseURL: base, key: 'fixture' }); assert.equal(r.type, 'success');
+});

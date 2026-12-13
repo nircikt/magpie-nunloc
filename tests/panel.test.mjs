@@ -1,0 +1,79 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createPanel, redact, windowsOf, cookieOf } from '../src/panel.mjs'
+
+const auth = { type: 'api', key: 'fixture-key', metadata: { baseURL: 'https://api.nun.loc.cc/abcdef0123456789/v1', cookieHeader: 'sid=fixture' } }
+const panel = (impl) => createPanel({ fetchImpl: impl, resolveAuth: async () => auth })
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+test('redaction removes credentials recursively but keeps usage fields', () => {
+  const out = redact({ key: 'sk-live', nested: { cookieHeader: 'x', token: 'y', value: 3 }, user: { id: 7, name: 'n', password: 'p', key: 'k', balance: 1 }, list: [{ secret: 's', model: 'Apex Atlas' }] })
+  assert.deepEqual(out, { nested: { value: 3 }, user: { id: 7, name: 'n', balance: 1 }, list: [{ model: 'Apex Atlas' }] })
+})
+
+test('balance stays aside (no fabricated percentage) and missing values are omitted', () => {
+  const w = windowsOf({ balance: { value: 128, found: true }, used: { value: 12 }, requests: { total: 40 } })
+  assert.equal(w.windows[0].name, '余额'); assert.equal(w.windows[0].aside, true)
+  assert.equal(w.windows[0].used, undefined); assert.match(w.windows[0].display, /128/); assert.match(w.windows[0].display, /12/)
+  assert.equal(w.balance, 128); assert.equal(w.spent, 12)
+  assert.deepEqual(windowsOf({ balance: { value: null, found: false, reason: 'no_key' } }).windows, [])
+  assert.equal(windowsOf({ balance: { value: '128' } }).windows.length, 0)
+})
+
+test('missing cookie degrades to kept without touching the network', async () => {
+  let hits = 0
+  const p = createPanel({ fetchImpl: async () => { hits++; return json({}) }, resolveAuth: async () => ({ type: 'api', key: 'k' }) })
+  const u = await p.usage({ type: 'api', key: 'k' })
+  assert.equal(hits, 0); assert.equal(u.signIn, 'kept'); assert.deepEqual(u.windows, []); assert.match(u.error, /Cookie/)
+  assert.equal(cookieOf({ metadata: { cookieHeader: 'a=1\r\nb=2' } }), '')
+})
+
+test('usage reads /api/me once per minute per cookie', async () => {
+  let hits = 0
+  const p = panel(async () => { hits++; return json({ user: { name: 'n' }, balance: { value: 5 }, used: { value: 1 }, requests: { total: 2 } }) })
+  const a = await p.usage(auth); const b = await p.usage(auth)
+  assert.equal(hits, 1); assert.equal(a.plan, 'NunLoc'); assert.equal(b.windows[0].balance, 5)
+})
+
+test('panel 401 is session_required and never marks the API key expired', async () => {
+  const p = panel(async () => json({ error: '请先登录。' }, 401))
+  const u = await p.usage(auth)
+  assert.equal(u.signIn, 'kept'); assert.ok(!('windows' in u) || Array.isArray(u.windows)); assert.equal(u.windows.length, 0)
+  assert.match(u.error, /面板会话/)
+})
+
+test('decoy redirect is reported, not followed', async () => {
+  const p = panel(async () => new Response(null, { status: 302, headers: { location: 'https://www.google.com/' } }))
+  const r = await p.tools.nunloc_account.execute({})
+  assert.equal(r.ok, false); assert.equal(r.code, 'session_required')
+})
+
+test('tools return redacted data and validated query ranges', async () => {
+  const seen = []
+  const p = panel(async (url) => {
+    seen.push(url)
+    if (url.endsWith('/api/health')) return json({ ok: true, version: '2.0.0' })
+    if (url.includes('/api/logs')) return json({ page: 1, size: 20, items: [{ model: 'Apex Atlas', key: 'leak', cost: 0.1 }] })
+    if (url.includes('/api/dashboard')) return json({ trend: [{ day: '2026-12-13', total: 3 }], key: 'leak' })
+    return json({ user: { name: 'n', key: 'leak' }, balance: { value: 9 } })
+  })
+  const health = await p.tools.nunloc_health.execute({})
+  assert.equal(health.ok, true); assert.equal(health.health.version, '2.0.0')
+  const acct = await p.tools.nunloc_account.execute({})
+  assert.equal(JSON.stringify(acct).includes('leak'), false)
+  const logs = await p.tools.nunloc_logs.execute({ page: 0, size: 999, days: 42 })
+  assert.equal(logs.ok, true); assert.equal(JSON.stringify(logs).includes('leak'), false)
+  assert.ok(seen.some((u) => u.includes('page=1&size=100&days=7')))
+  const dash = await p.tools.nunloc_dashboard.execute({ days: 30 })
+  assert.ok(seen.some((u) => u.endsWith('/api/dashboard?days=30')))
+  assert.equal(JSON.stringify(dash).includes('leak'), false)
+})
+
+test('every tool declares a closed schema and an execute function', async () => {
+  const p = panel(async () => json({}))
+  for (const [name, tool] of Object.entries(p.tools)) {
+    assert.match(name, /^[A-Za-z0-9_-]{1,48}$/)
+    assert.equal(tool.args.type, 'object'); assert.equal(tool.args.additionalProperties, false)
+    assert.equal(typeof tool.execute, 'function')
+  }
+})

@@ -15,12 +15,9 @@ const cfg = {}; await plugin.config(cfg);
 assert.equal(cfg.provider.nunloc.models['Apex Atlas'].tool_call, true);
 assert.equal(plugin.auth.provider, plugin.provider.id);
 assert.equal(plugin.auth.maxConcurrency, 1);
-for (const [name, tool] of Object.entries(plugin.tool)) {
-  assert.match(name, /^[A-Za-z0-9_-]{1,48}$/);
-  assert.equal(tool.args.type, 'object');
-  assert.equal(tool.args.additionalProperties, false);
-  assert.equal(typeof tool.execute, 'function');
-}
+assert.equal(plugin.auth.single, true);
+for (const key of ['tool', 'tools', 'server']) assert.equal(plugin[key], undefined);
+assert.equal(pkg.tools, undefined);
 async function scan(dir) {
   for (const item of await readdir(dir, { withFileTypes: true })) {
     if (['.git','node_modules'].includes(item.name)) continue;
@@ -38,4 +35,4 @@ async function scan(dir) {
   }
 }
 await scan(root);
-console.log(`PASS manifest, single export, provider capabilities, ${Object.keys(plugin.tool).length} tool schemas, source hygiene`);
+console.log('PASS manifest, single export, single account, provider capabilities, zero tools, source hygiene');

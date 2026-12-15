@@ -1,10 +1,10 @@
 {
   "name": "magpie-nunloc",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
-  "description": "NunLoc provider for Magpie: streaming relay, model discovery and account console tools",
+  "description": "NunLoc single-account Magpie provider: streaming relay, model discovery and quota; zero tools",
   "license": "MIT",
   "engines": { "node": ">=22" },
   "files": ["index.mjs", "src", "tests", "scripts", "README.md", "CHANGELOG.md", "LICENSE"],

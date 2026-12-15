@@ -23,6 +23,15 @@ test('the plugin loader enforces a configured response limit', async () => {
   assert.equal(res.status, 502);
   assert.equal((await res.json()).error.code, 'upstream_too_large');
 });
+test('injected fetch always wins and the provider has no tool surface', async () => {
+  let calls = 0;
+  const plugin = await NunLocPlugin({}, { direct: true, fetch: async () => { calls++; return Response.json({ data: [] }); } });
+  const loader = await plugin.auth.loader(async () => auth);
+  assert.equal((await loader.fetch(`${base}/models`)).status, 200);
+  assert.equal(calls, 1);
+  assert.equal(plugin.auth.single, true);
+  for (const key of ['tool', 'tools', 'server']) assert.equal(plugin[key], undefined);
+});
 test('missing credentials mark the static dynamic catalog as fallback', async () => {
   const catalog = createCatalog(async () => { throw new Error('must stay offline') });
   const models = await catalog(null);
@@ -120,6 +129,6 @@ test('factory registers models before sign-in and loader guards missing credenti
   const p = await NunLocPlugin(null, { fetch: async () => { throw Error('unexpected upstream'); } });
   const cfg = {}; await p.config(cfg); assert.equal(cfg.provider.nunloc.models['Apex Atlas'].tool_call, true);
   const loader = await p.auth.loader(async () => null); assert.equal((await loader.fetch(base)).status, 401);
-  assert.ok(p.tool); assert.equal(p.provider.id, 'nunloc');
+   assert.equal(p.tool, undefined); assert.equal(p.tools, undefined); assert.equal(p.auth.single, true); assert.equal(p.provider.id, 'nunloc');
   const r = await p.auth.methods[0].authorize({ baseURL: base, key: 'fixture' }); assert.equal(r.type, 'success');
 });

@@ -1,4 +1,4 @@
-import { NAME, PROVIDER, SDK, SITE, UNCONFIGURED, credentials, loginRecord, importCustom, configDirectory, storedAccount } from './src/auth.mjs';
+import { NAME, PROVIDER, SDK, SITE, UNCONFIGURED, credentials, loginRecord, importCustom, configDirectory } from './src/auth.mjs';
 import { createCatalog, fallbackModels } from './src/catalog.mjs';
 import { createRelay } from './src/relay.mjs';
 import { createPanel } from './src/panel.mjs';
@@ -7,13 +7,13 @@ import { createDirectFetch } from './src/transport.mjs';
 export const NunLocPlugin = async (input = {}, options = {}) => {
   input ??= {}; options ??= {};
   const hostFetch = typeof options.fetch === 'function' ? options.fetch : globalThis.fetch;
-  // Bun fixes HTTPS_PROXY at startup; use the direct keep-alive transport unless explicitly opted out.
-  const fetchImpl = options.direct === false || options.proxy === 'host'
+  // Injected fetch always wins; the host normally owns connection reuse and proxy routing.
+  const fetchImpl = typeof options.fetch === 'function' || options.direct !== true
     ? hostFetch
     : createDirectFetch({ timeoutMs: Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 30000 });
   const directory = configDirectory(input);
   const catalog = createCatalog(fetchImpl, options);
-  const panel = createPanel({ fetchImpl, resolveAuth: account => storedAccount(directory, account) });
+  const panel = createPanel({ fetchImpl });
   const actions = input.magpie?.cardActions === true ? [{ id: 'console', label: '打开 NunLoc 控制台' }] : [];
   return {
     config: async cfg => {
@@ -23,6 +23,7 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
     },
     auth: {
       provider: PROVIDER,
+      single: true,
       maxConcurrency: 1,
       methods: [
         {
@@ -71,6 +72,5 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
       } : {}),
     },
     provider: { id: PROVIDER, async models(provider, ctx = {}) { return catalog(ctx?.auth); } },
-    tool: panel.tools,
   };
 };

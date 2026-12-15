@@ -59,7 +59,8 @@ test('strips inbound credentials, forces Bearer, keeps content-type, no redirect
   assert.equal(rec.state.init.headers['x-forwarded-for'], undefined)
   assert.equal(rec.state.init.headers['content-type'], 'application/json')
   assert.equal(rec.state.init.redirect, 'manual')
-  assert.equal(rec.state.init.headers['content-length'], String(Buffer.byteLength(JSON.stringify({ model: 'Apex Atlas', messages: [] }))))
+  // content-length is left to fetch itself; a hand-computed value corrupts multipart/stream bodies.
+  assert.equal(rec.state.init.headers['content-length'], undefined)
 })
 
 test('cross-origin redirects do not echo their location or infer an outage', async () => {
@@ -80,9 +81,13 @@ test('a same-origin redirect stays a plain upstream_redirect', async () => {
   assert.equal((await res.json()).error.code, 'upstream_redirect')
 })
 
-test('401/403 becomes model-safe 401 kept, 429 keeps retry-after', async () => {
+test('401 stays 401 kept, model-level 403 stays 403 kept, 429 keeps retry-after', async () => {
   const unauth = await make(async () => okJson({ error: 'nope' }, 401))(`${base}/models`)
   assert.equal(unauth.status, 401); assert.equal(unauth.headers.get('x-magpie-sign-in'), 'kept')
+  const forbidden = await make(async () => okJson({ error: 'model not allowed for this account' }, 403))(`${base}/chat/completions`, { method: 'POST', body: '{}' })
+  assert.equal(forbidden.status, 403)
+  assert.equal(forbidden.headers.get('x-magpie-sign-in'), 'kept')
+  assert.equal((await forbidden.json()).error.code, 'upstream_forbidden')
   const limited = await make(async () => new Response('', { status: 429, headers: { 'retry-after': '17' } }))(`${base}/models`)
   assert.equal(limited.status, 429); assert.equal(limited.headers.get('retry-after'), '17')
 })
@@ -138,4 +143,245 @@ test('request body from Request objects is preserved once', async () => {
   const req = new Request(`${base}/chat/completions`, { method: 'POST', body: payload, headers: { 'content-type': 'application/json', authorization: 'Bearer attacker' } })
   assert.equal((await relay(req)).status, 200)
   assert.equal(Buffer.from(rec.state.init.body).toString('utf8'), payload)
+})
+
+test('a consumed Request body fails loudly as 400 instead of silently dropping the payload', async () => {
+  const relay = make(async () => { throw new Error('must not be called') })
+  const req = new Request(`${base}/chat/completions`, { method: 'POST', body: '{"a":1}', headers: { 'content-type': 'application/json' } })
+  await req.arrayBuffer() // disturb the body so clone() throws
+  const res = await relay(req)
+  assert.equal(res.status, 400)
+  const body = await res.json()
+  assert.equal(body.error.code, 'bad_request')
+  assert.match(body.error.message, /请求体/)
+})
+
+test('FormData and stream bodies pass through untouched, with duplex only for streams', async () => {
+  const rec = { state: { init: null } }
+  const relay = make(async (url, init) => { rec.state.init = init; return okJson({ ok: true }) })
+  const fd = new FormData()
+  fd.append('file', new Blob([new Uint8Array([1, 2, 3])], { type: 'application/octet-stream' }), 'a.bin')
+  fd.append('model', 'whisper-1')
+  assert.equal((await relay(`${base}/audio/transcriptions`, { method: 'POST', body: fd })).status, 200)
+  assert.equal(rec.state.init.body, fd)
+  assert.equal(rec.state.init.headers['content-length'], undefined)
+  assert.equal(rec.state.init.duplex, undefined)
+
+  const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"a":1}')); c.close() } })
+  assert.equal((await relay(`${base}/chat/completions`, { method: 'POST', body: stream })).status, 200)
+  assert.equal(rec.state.init.body, stream)
+  assert.equal(rec.state.init.duplex, 'half')
+  assert.equal(rec.state.init.headers['content-length'], undefined)
+})
+
+test('model-parameter token errors are not misclassified as auth failures', async () => {
+  const res = await make(async () => okJson({ error: { message: 'max_tokens must be at most 4096 for this model' } }))(`${base}/chat/completions`, { method: 'POST', body: '{}' })
+  assert.equal(res.status, 400)
+  assert.equal((await res.json()).error.code, 'upstream_error')
+})
+
+test('SSE uses pull backpressure: the upstream is not drained ahead of the consumer', async () => {
+  const frames = ['data: a\n\n', 'data: b\n\n', 'data: [DONE]\n\n']
+  const enc = new TextEncoder()
+  let pulls = 0
+  const upstream = new ReadableStream({
+    pull(c) {
+      if (pulls < frames.length) c.enqueue(enc.encode(frames[pulls]))
+      else c.close()
+      pulls++
+    },
+  })
+  const relay = make(async () => new Response(upstream, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+  const res = await relay(`${base}/chat/completions`, { method: 'POST', body: '{"stream":true}' })
+  await new Promise((r) => setTimeout(r, 30))
+  assert.ok(pulls <= 2, `upstream pulled ${pulls} times before the consumer read anything`)
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  let text = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    text += dec.decode(value, { stream: true })
+  }
+  assert.equal(text, frames.join(''))
+})
+
+test('SSE idle settles the consumer even when the upstream ignores signal and cancel', async () => {
+  const upstream = new ReadableStream({
+    pull() {}, // never enqueues
+    cancel() { return new Promise(() => {}) }, // never settles
+  })
+  const relay = make(async () => new Response(upstream, { status: 200, headers: { 'content-type': 'text/event-stream' } }), { idleMs: 25 })
+  const res = await relay(`${base}/chat/completions`, { method: 'POST', body: '{"stream":true}' })
+  const reader = res.body.getReader()
+  const outcome = await Promise.race([
+    reader.read().then(() => 'settled', (e) => `error: ${e?.code ?? e?.message}`),
+    new Promise((r) => setTimeout(() => r('hung'), 500)),
+  ])
+  assert.match(outcome, /^error: IDLE_TIMEOUT/)
+})
+
+test('outer cancellation settles an in-flight SSE read even when the upstream ignores cancel', async () => {
+  const enc = new TextEncoder()
+  let sent = false
+  const upstream = new ReadableStream({
+    pull(c) { if (!sent) { sent = true; c.enqueue(enc.encode('data: first\n\n')) } },
+    cancel() { return new Promise(() => {}) },
+  })
+  const relay = make(async () => new Response(upstream, { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+  const ac = new AbortController()
+  const res = await relay(`${base}/chat/completions`, { method: 'POST', body: '{"stream":true}', signal: ac.signal })
+  const reader = res.body.getReader()
+  assert.equal(new TextDecoder().decode((await reader.read()).value), 'data: first\n\n')
+  ac.abort()
+  const outcome = await Promise.race([
+    reader.read().then(() => 'settled', (e) => `error: ${e?.name}`),
+    new Promise((r) => setTimeout(() => r('hung'), 500)),
+  ])
+  assert.equal(outcome, 'error: AbortError')
+})
+
+test('non-stream body reads have an idle deadline that settles despite a hostile upstream', async () => {
+  const upstream = new ReadableStream({ pull() {}, cancel() { return new Promise(() => {}) } })
+  const relay = make(async () => new Response(upstream, { status: 200, headers: { 'content-type': 'application/json' } }), { idleMs: 25 })
+  const res = await relay(`${base}/models`)
+  assert.equal(res.status, 504)
+  assert.equal((await res.json()).error.code, 'timeout')
+})
+
+test('first-byte timeout wins even if fetch ignores the signal; the late response body is cancelled', async () => {
+  let count = 0
+  let lateCancelled = false
+  const relay = make((url, init) => {
+    count++
+    return new Promise((resolve) => {
+      setTimeout(() => resolve(new Response(new ReadableStream({
+        pull() {},
+        cancel() { lateCancelled = true },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } })), 60)
+    })
+  }, { timeoutMs: 20 })
+  const res = await relay(`${base}/chat/completions`, { method: 'POST', body: '{}' })
+  assert.equal(res.status, 504)
+  assert.equal(count, 1) // POST is never retried
+  await new Promise((r) => setTimeout(r, 120))
+  assert.equal(lateCancelled, true)
+})
+
+test('timeout normalization: 0 disables, NaN/negative fall back to defaults, huge values are capped', async () => {
+  const slow = async () => { await new Promise((r) => setTimeout(r, 40)); return okJson({ ok: true }) }
+  for (const t of [0, NaN, -100, 2 ** 32]) {
+    const res = await make(slow, { timeoutMs: t })(`${base}/models`)
+    assert.equal(res.status, 200, `timeoutMs=${t} should not fire immediately`)
+  }
+})
+
+test('idleMs normalization: NaN falls back to the default instead of an instant idle abort', async () => {
+  const upstream = new ReadableStream({
+    start(c) { setTimeout(() => { c.enqueue(new TextEncoder().encode('data: ok\n\n')); c.close() }, 40) },
+  })
+  const relay = make(async () => new Response(upstream, { status: 200, headers: { 'content-type': 'text/event-stream' } }), { idleMs: NaN })
+  const res = await relay(`${base}/chat/completions`, { method: 'POST', body: '{}' })
+  assert.equal(await res.text(), 'data: ok\n\n')
+})
+
+test('binary downstream cancellation resolves without awaiting hostile upstream cancellation', async () => {
+  let cancelled = false
+  const upstream = new ReadableStream({ pull() {}, cancel() { cancelled = true; return new Promise(() => {}) } })
+  const res = await make(async () => new Response(upstream, { headers: { 'content-type': 'audio/mpeg' } }))(`${base}/audio/speech`, { method: 'POST', body: '{}' })
+  const outcome = await Promise.race([res.body.cancel().then(() => 'cancelled'), new Promise((r) => setTimeout(() => r('hung'), 100))])
+  assert.equal(outcome, 'cancelled')
+  assert.equal(cancelled, true)
+})
+
+test('non-stream cancellation settles as 499 even when upstream ignores signal', async () => {
+  let cancelled = false
+  const upstream = new ReadableStream({ pull() {}, cancel() { cancelled = true; return new Promise(() => {}) } })
+  const ac = new AbortController()
+  const pending = make(async () => new Response(upstream, { headers: { 'content-type': 'application/json' } }))(`${base}/models`, { signal: ac.signal })
+  setTimeout(() => ac.abort(), 20)
+  const outcome = await Promise.race([pending, new Promise((r) => setTimeout(() => r('hung'), 200))])
+  assert.equal(outcome.status, 499)
+  assert.equal(cancelled, true)
+})
+
+test('fetch cancellation settles as 499 even when fetch ignores signal', async () => {
+  const ac = new AbortController()
+  const pending = make(() => new Promise(() => {}))(`${base}/models`, { signal: ac.signal })
+  ac.abort()
+  const outcome = await Promise.race([pending, new Promise((r) => setTimeout(() => r('hung'), 100))])
+  assert.equal(outcome.status, 499)
+})
+
+test('binary idle cancels an unread upstream and subsequently errors the consumer', async () => {
+  let cancelled = false
+  const upstream = new ReadableStream({ pull() {}, cancel() { cancelled = true; return new Promise(() => {}) } })
+  const res = await make(async () => new Response(upstream, { headers: { 'content-type': 'application/octet-stream' } }), { idleMs: 20 })(`${base}/models`)
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(cancelled, true)
+  await assert.rejects(res.arrayBuffer(), { code: 'IDLE_TIMEOUT' })
+})
+
+test('a multipart Request preserves its original boundary and exact bytes', async () => {
+  const fd = new FormData()
+  fd.append('file', new Blob([new Uint8Array([0, 255, 128, 13, 10])]), 'fixture.bin')
+  const request = new Request(`${base}/audio/transcriptions`, { method: 'POST', body: fd })
+  const expected = new Uint8Array(await request.clone().arrayBuffer())
+  const rec = recorder(okJson({ ok: true }))
+  assert.equal((await make(rec.impl)(request)).status, 200)
+  assert.deepEqual(new Uint8Array(rec.state.init.body), expected)
+  assert.equal(rec.state.init.headers['content-type'], request.headers.get('content-type'))
+  assert.equal(rec.state.init.headers['content-length'], undefined)
+})
+
+test('binary passthrough also respects downstream backpressure', async () => {
+  let pulls = 0
+  const upstream = new ReadableStream({ pull(c) { pulls++; c.enqueue(new Uint8Array([255])) } })
+  const res = await make(async () => new Response(upstream, { headers: { 'content-type': 'audio/mpeg' } }))(`${base}/audio/speech`, { method: 'POST', body: '{}' })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.ok(pulls <= 2, `binary upstream pulled ${pulls} times without consumption`)
+  await res.body.cancel()
+})
+
+test('tuple headers are supported and inbound credential headers are removed', async () => {
+  const rec = recorder(okJson({ ok: true }))
+  const res = await make(rec.impl)(`${base}/models`, { headers: [['X-Api-Key', 'private'], ['X-Goog-Api-Key', 'private'], ['X-Access-Token', 'private'], ['Authorization', 'private'], ['X-Request-Id', 'fixture']] })
+  assert.equal(res.status, 200)
+  assert.equal(rec.state.init.headers['authorization'], `Bearer ${key}`)
+  for (const h of ['x-api-key', 'x-goog-api-key', 'x-access-token']) assert.equal(rec.state.init.headers[h], undefined)
+  assert.equal(rec.state.init.headers['x-request-id'], 'fixture')
+})
+
+test('malformed input, init and headers return Response without calling fetch', async () => {
+  let calls = 0
+  const relay = make(async () => { calls++; return okJson({ ok: true }) })
+  for (const input of [null, undefined, {}, [], 5, Symbol('invalid')]) assert.equal((await relay(input)).status, 400)
+  for (const init of [null, [], 5, { headers: [['bad header', 'x']] }, { headers: [['x']] }, { signal: {} }]) assert.equal((await relay(`${base}/models`, init)).status, 400)
+  assert.equal(calls, 0)
+})
+
+test('outer relay catch converts unexpected upstream shapes into Response', async () => {
+  const res = await make(async () => null)(`${base}/models`)
+  assert.ok(res instanceof Response)
+  assert.equal(res.status, 502)
+})
+
+test('numeric options reject coercible null, boolean, array and whitespace values', async () => {
+  for (const value of [null, true, false, [], [1], '   ']) {
+    const res = await make(async () => { await new Promise((r) => setTimeout(r, 10)); return okJson({ ok: true }) }, { timeoutMs: value, idleMs: value, maxBytes: value })(`${base}/models`)
+    assert.equal(res.status, 200, `invalid option ${JSON.stringify(value)} must use the default`)
+  }
+  for (const value of [0, NaN, -1, Infinity, '']) {
+    const res = await make(async () => okJson({ data: 'payload' }), { maxBytes: value })(`${base}/models`)
+    assert.equal(res.status, 200)
+  }
+})
+
+test('model_not_found code takes precedence over token-related message text', async () => {
+  const res = await make(async () => okJson({ error: { code: 'model_not_found', message: 'invalid max_tokens value for this model' } }))(`${base}/chat/completions`, { method: 'POST', body: '{}' })
+  assert.equal(res.status, 404)
+  assert.equal(res.headers.get('x-magpie-sign-in'), 'kept')
+  assert.equal((await res.json()).error.code, 'model_not_found')
+  const param = await make(async () => okJson({ error: { message: 'invalid max_tokens value for this model' } }))(`${base}/models`)
+  assert.equal(param.status, 400)
 })

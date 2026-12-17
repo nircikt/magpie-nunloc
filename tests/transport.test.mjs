@@ -8,7 +8,7 @@ import zlib from 'node:zlib'
 import { Readable } from 'node:stream'
 import { EventEmitter } from 'node:events'
 import { getEventListeners } from 'node:events'
-import { createDirectFetch, decodeBody } from '../src/transport.mjs'
+import { createDirectFetch, createResilientFetch, decodeBody, isProxyFailure } from '../src/transport.mjs'
 
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 
@@ -364,4 +364,44 @@ test('request error rejects and is not retried', async (t) => {
   await assert.rejects(fetch('https://example.test/'), /socket hang up/)
   await tick()
   assert.equal(mock.requests.length, 1)
+})
+
+// ---------- proxy fallback ----------
+
+const proxyRefused = () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } })
+
+test('proxy ECONNREFUSED falls back to direct once for a replayable body', async () => {
+  let directCalls = 0
+  const hostFetch = async () => { throw proxyRefused() }
+  const directFetch = async () => { directCalls++; return new Response('{"ok":true}', { headers: { 'content-type': 'application/json' } }) }
+  const fetch = createResilientFetch({ hostFetch, directFetch })
+  const res = await fetch('https://api.nun.loc.cc/p/v1/chat/completions', { method: 'POST', body: '{"model":"Apex Atlas"}' })
+  assert.equal(res.status, 200)
+  assert.equal(directCalls, 1)
+})
+
+test('proxy fallback never replays a stream body or a caller abort', async () => {
+  let directCalls = 0
+  const directFetch = async () => { directCalls++; return new Response('{}') }
+  const stream = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{}')); c.close() } })
+  const fetch = createResilientFetch({ hostFetch: async () => { throw proxyRefused() }, directFetch })
+  await assert.rejects(fetch('https://api.nun.loc.cc/p/v1/chat/completions', { method: 'POST', body: stream }))
+  const abort = Object.assign(new Error('aborted'), { name: 'AbortError' })
+  const fetchAbort = createResilientFetch({ hostFetch: async () => { throw abort }, directFetch })
+  await assert.rejects(fetchAbort('https://api.nun.loc.cc/p/v1/models'))
+  assert.equal(directCalls, 0)
+})
+
+test('proxy failure detection is narrow and direct can be disabled', async () => {
+  assert.equal(isProxyFailure(proxyRefused()), true)
+  assert.equal(isProxyFailure(new Error('socket hang up')), false)
+  assert.equal(isProxyFailure(Object.assign(new Error('aborted'), { name: 'AbortError' })), false)
+  let directCalls = 0
+  const fetch = createResilientFetch({
+    hostFetch: async () => { throw proxyRefused() },
+    directFetch: async () => { directCalls++; return new Response('{}') },
+    allowDirect: false,
+  })
+  await assert.rejects(fetch('https://api.nun.loc.cc/p/v1/models'))
+  assert.equal(directCalls, 0)
 })

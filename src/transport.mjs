@@ -76,7 +76,7 @@ function webBody(nodeStream) {
   })
 }
 
-export function createDirectFetch({ timeoutMs = 30000 } = {}) {
+export function createDirectFetch({ timeoutMs = 120000 } = {}) {
   if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_TIMEOUT_MS) {
     throw new RangeError(`timeoutMs must be a finite number in [0, ${MAX_TIMEOUT_MS}]`)
   }
@@ -152,6 +152,40 @@ export function createDirectFetch({ timeoutMs = 30000 } = {}) {
 }
 
 export function destroyTransport() { agent.destroy() }
+
+const REPLAYABLE = (body) => {
+  if (body == null) return true
+  if (typeof body === 'string' || typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return true
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(body)) return true
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return true
+  return false
+}
+
+export function isProxyFailure(err) {
+  if (!err || err.name === 'AbortError' || err.name === 'TimeoutError') return false
+  const code = String(err.cause?.code ?? err.code ?? '')
+  if (['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT'].includes(code)) return true
+  return /proxyconnect|proxy connection|ECONNREFUSED/i.test(String(err.message ?? ''))
+}
+
+/**
+ * Host fetch first; only when the host proxy itself is unreachable, retry once over the
+ * direct transport. A POST is retried only when its body can be replayed and no upstream
+ * response was received, so a connection-refused proxy cannot duplicate a generation.
+ */
+export function createResilientFetch({ hostFetch = globalThis.fetch, directFetch, allowDirect = true } = {}) {
+  if (typeof hostFetch !== 'function') throw new Error('hostFetch required')
+  if (typeof directFetch !== 'function') throw new Error('directFetch required')
+  return async function resilientFetch(input, init = {}) {
+    try {
+      return await hostFetch(input, init)
+    } catch (err) {
+      const body = init?.body ?? (typeof Request !== 'undefined' && input instanceof Request ? input.body : null)
+      if (!allowDirect || !isProxyFailure(err) || !REPLAYABLE(body)) throw err
+      return directFetch(input, init)
+    }
+  }
+}
 
 /**
  * Decode a response body whose vendor ignored `accept-encoding: identity`.

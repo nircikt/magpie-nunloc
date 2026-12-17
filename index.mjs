@@ -2,19 +2,40 @@ import { NAME, PROVIDER, SDK, SITE, UNCONFIGURED, credentials, loginRecord, impo
 import { createCatalog, fallbackModels } from './src/catalog.mjs';
 import { createRelay } from './src/relay.mjs';
 import { createPanel } from './src/panel.mjs';
-import { createDirectFetch } from './src/transport.mjs';
+import { createDirectFetch, createResilientFetch } from './src/transport.mjs';
 
 export const NunLocPlugin = async (input = {}, options = {}) => {
   input ??= {}; options ??= {};
   const hostFetch = typeof options.fetch === 'function' ? options.fetch : globalThis.fetch;
-  // Injected fetch always wins; the host normally owns connection reuse and proxy routing.
-  const fetchImpl = typeof options.fetch === 'function' || options.direct !== true
+  const baseTimeout = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 120000;
+  const directTimeout = Number.isFinite(options.directTimeoutMs) && options.directTimeoutMs > 0
+    ? options.directTimeoutMs
+    : Math.max(baseTimeout, 120000);
+  const directFetch = createDirectFetch({ timeoutMs: directTimeout });
+  // Injected fetch always wins; otherwise keep the host proxy and fall back to direct only
+  // when the proxy itself is unreachable (the direct hop is verified by /health).
+  const fetchImpl = typeof options.fetch === 'function'
     ? hostFetch
-    : createDirectFetch({ timeoutMs: Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 30000 });
+    : options.direct === true
+      ? directFetch
+      : createResilientFetch({ hostFetch, directFetch, allowDirect: options.direct !== false });
+  const state = { cooldowns: new Map(), lastError: null };
   const directory = configDirectory(input);
   const catalog = createCatalog(fetchImpl, options);
   const panel = createPanel({ fetchImpl });
   const actions = input.magpie?.cardActions === true ? [{ id: 'console', label: '打开 NunLoc 控制台' }] : [];
+  const withStatus = result => {
+    const windows = Array.isArray(result?.windows) ? [...result.windows] : [];
+    const now = Date.now();
+    const active = [...state.cooldowns.values()].find(item => item.until > now);
+    if (active) {
+      windows.push({ name: '上游免费池', aside: true, display: `冷却中 · ${Math.max(1, Math.ceil((active.until - now) / 1000))} 秒` });
+    } else if (state.lastError && now - state.lastError.at < 600000) {
+      const minutes = Math.max(1, Math.round((now - state.lastError.at) / 60000));
+      windows.push({ name: '上游免费池', aside: true, display: `${state.lastError.code} · ${minutes} 分钟前` });
+    }
+    return { ...result, windows };
+  };
   return {
     config: async cfg => {
       if (!cfg || typeof cfg !== 'object') return;
@@ -54,14 +75,27 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
         catch {
           return { baseURL: UNCONFIGURED, fetch: async () => Response.json({ error: { code: 'sign_in_required', message: '请配置 NunLoc API Key 与连接地址' } }, { status: 401, headers: { 'x-magpie-sign-in': 'kept' } }) };
         }
-        return { baseURL: c.baseURL, apiKey: c.key, fetch: createRelay({ fetchImpl, ...c, timeoutMs: options.timeoutMs, idleMs: options.idleMs, maxBytes: options.maxBytes }) };
+        return {
+          baseURL: c.baseURL,
+          apiKey: c.key,
+          fetch: createRelay({
+            fetchImpl,
+            ...c,
+            timeoutMs: options.timeoutMs,
+            idleMs: options.idleMs,
+            maxBytes: options.maxBytes,
+            cooldownMs: options.cooldownMs,
+            state,
+          }),
+        };
       },
       async usage(getAuth, provider, context = {}) {
         try {
           const result = await panel.usage(await getAuth(), context ?? {});
-          return actions.length ? { ...result, actions } : result;
+          const decorated = withStatus(result);
+          return actions.length ? { ...decorated, actions } : decorated;
         } catch {
-          return { plan: NAME, windows: [], signIn: 'kept', error: '面板用量暂未读取；API Key 保持不变', ...(actions.length ? { actions } : {}) };
+          return { ...withStatus({ plan: NAME, windows: [], signIn: 'kept', error: '面板用量暂未读取；API Key 保持不变' }), ...(actions.length ? { actions } : {}) };
         }
       },
       ...(actions.length ? {

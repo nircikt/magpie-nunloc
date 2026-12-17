@@ -35,7 +35,7 @@ test('injected fetch always wins and the provider has no tool surface', async ()
 test('missing credentials mark the static dynamic catalog as fallback', async () => {
   const catalog = createCatalog(async () => { throw new Error('must stay offline') });
   const models = await catalog(null);
-  assert.deepEqual(Object.keys(models), ['Apex Atlas']);
+  assert.deepEqual(Object.keys(models), ['Apex Atlas', 'Prime Sirius']);
   assert.equal(models[Symbol.for('magpie.fellBack')], true);
 });
 test('card action declaration is exposed through usage and dispatched by id', async () => {

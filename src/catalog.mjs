@@ -3,7 +3,12 @@ import { SDK, UNCONFIGURED, credentials } from './auth.mjs';
 import { createRelay } from './relay.mjs';
 
 const TYPES = ['text', 'image', 'audio', 'video', 'pdf'];
-const FALLBACK = { id: 'Apex Atlas', name: 'Apex Atlas', supports_vision: true, supports_reasoning: true, supports_function_calling: true, modalities: { input: ['text', 'image'], output: ['text'] } };
+// Both live models are kept when /models is briefly unavailable; dropping the second
+// model used to make it disappear from Magpie until the next catalog refresh.
+const FALLBACKS = [
+  { id: 'Apex Atlas', name: 'Apex Atlas', supports_vision: true, supports_reasoning: true, supports_function_calling: true, modalities: { input: ['text', 'image'], output: ['text'] } },
+  { id: 'Prime Sirius', name: 'Prime Sirius', supports_vision: false, supports_reasoning: true, supports_function_calling: true, modalities: { input: ['text'], output: ['text'] } },
+];
 const plain = x => x && typeof x === 'object' && !Array.isArray(x);
 export function modelEntry(raw, baseURL = UNCONFIGURED, dynamic = false) {
   if (!plain(raw) || typeof raw.id !== 'string' || !raw.id.trim() || ['__proto__', 'prototype', 'constructor'].includes(raw.id)) return null;
@@ -30,7 +35,7 @@ export function modelEntry(raw, baseURL = UNCONFIGURED, dynamic = false) {
   return entry;
 }
 export function fallbackModels(baseURL = UNCONFIGURED, dynamic = false) {
-  return { [FALLBACK.id]: modelEntry(FALLBACK, baseURL, dynamic) };
+  return Object.fromEntries(FALLBACKS.map(model => [model.id, modelEntry(model, baseURL, dynamic)]));
 }
 function fallbackResult(baseURL = UNCONFIGURED) {
   const models = fallbackModels(baseURL, true);

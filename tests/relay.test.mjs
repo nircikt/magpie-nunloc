@@ -94,7 +94,7 @@ test('401 stays 401 kept, model-level 403 stays 403 kept, 429 keeps retry-after'
 
 test('200 envelopes with error are re-classified, not passed as success', async () => {
   const quota = await make(async () => okJson({ error: { message: '余额不足，请充值', code: 'insufficient_balance' } }))(`${base}/chat/completions`, { method: 'POST', body: '{}' })
-  assert.equal(quota.status, 429); assert.equal(quota.headers.get('retry-after'), '5')
+  assert.equal(quota.status, 429); assert.equal(quota.headers.get('retry-after'), '60')
   const auth = await make(async () => okJson({ success: false, error: '无效的 key' }))(`${base}/models`)
   assert.equal(auth.status, 401)
   const other = await make(async () => okJson({ error: { message: '参数错误' } }))(`${base}/models`)

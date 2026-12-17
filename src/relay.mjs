@@ -5,9 +5,17 @@ const DROP = new Set(['host', 'cookie', 'authorization', 'content-length', 'acce
 const CREDENTIAL_HEADER = /(?:authorization|authentication|api[-_]?key|access[-_]?token|auth[-_]?token|^x[-_]token$|^token$|^x[-_]auth$|^x[-_]goog[-_]api[-_]key$)/i
 // Bare `key`/`token` used to misclassify model-parameter errors ("max_tokens …") as auth failures.
 const AUTH_WORDS = /(?:invalid|expired|missing|无效|过期|缺少).{0,20}(?:api[ _-]?key|\btoken\b|\bkey\b|凭据)|(?:api[ _-]?key|\btoken\b|凭据).{0,20}(?:invalid|expired|无效|过期)|unauthor|authentication|未登录|登录失效/i
-const QUOTA_WORDS = /余额|额度|欠费|不足|quota|balance|credit|insufficient|exceed|limit/i
-const RATE_WORDS = /rate|频繁|太快|too many|稍后/i
+const AUTH_CODES = /^(?:invalid_api_key|invalid_token|unauthorized|authentication_error|token_expired)$/i
+// Codes are authoritative; message regexes below intentionally avoid bare `limit`/`exceed`/`rate`,
+// which used to turn "max_tokens …" and "context length exceeded" into false 429s.
+const QUOTA_CODES = /^(?:free_usage_limit_reached|insufficient_quota|insufficient_balance|quota_exceeded|usage_limit_reached|billing_hard_limit_reached|credit_limit_reached)$/i
+const RATE_CODES = /^(?:rate_limit_error|rate_limit_exceeded|too_many_requests|requests_per_minute_exceeded|requests_per_day_exceeded)$/i
+const QUOTA_WORDS = /余额不足|额度不足|额度已用|额度已用完|欠费|free_usage_limit|insufficient (?:quota|balance|credit)|exceeded your current quota|billing hard limit|usage limit reached/i
+const RATE_WORDS = /rate limit|too many requests|请求过于频繁|频率过快|限流|请稍后重试/i
+const LIMIT_FRAME_CODE = /"code"\s*:\s*"(free_usage_limit_reached|insufficient_quota|insufficient_balance|quota_exceeded|usage_limit_reached|rate_limit_exceeded)"/i
+const LIMIT_FRAME_TYPE = /"type"\s*:\s*"rate_limit_error"/i
 const MAX_TIMER = 2147483647 // setTimeout overflow guard: 2^31 - 1
+const DEFAULT_COOLDOWN_MS = 30000
 
 const json = (body, status, extra = {}) => new Response(JSON.stringify(body), {
   status,
@@ -17,6 +25,31 @@ const fail = (status, code, message, extra = {}) => json({ error: { message, typ
 const abortError = (signal) => Object.assign(new Error('aborted'), { name: 'AbortError', signal })
 const idleError = () => Object.assign(new Error('idle timeout'), { code: 'IDLE_TIMEOUT' })
 const dropBody = (res) => { try { res?.body?.cancel?.().catch?.(() => {}) } catch {} }
+const cooldownFrame = (text) => LIMIT_FRAME_CODE.test(text) || LIMIT_FRAME_TYPE.test(text)
+
+function classifyError({ status, code, type, message }) {
+  const modelMissing = /^(?:model_not_found|model_unavailable|unsupported_model)$/i.test(code)
+  const quota = QUOTA_CODES.test(code) || QUOTA_WORDS.test(message)
+  const rate = !quota && (RATE_CODES.test(code) || RATE_CODES.test(type) || RATE_WORDS.test(message))
+  const auth = !quota && !rate && (AUTH_CODES.test(code) || AUTH_WORDS.test(message))
+  const mapped = status !== 200 ? status : modelMissing ? 404 : quota || rate ? 429 : auth ? 401 : 400
+  return { mapped, modelMissing, quota, rate, auth }
+}
+
+function modelOf(body) {
+  if (body == null) return ''
+  try {
+    let text
+    if (typeof body === 'string') text = body
+    else if (body instanceof ArrayBuffer) text = Buffer.from(body).toString('utf8')
+    else if (ArrayBuffer.isView(body)) text = Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString('utf8')
+    else return ''
+    const parsed = JSON.parse(text)
+    return typeof parsed?.model === 'string' ? parsed.model : ''
+  } catch {
+    return ''
+  }
+}
 
 // 0 disables a watchdog; NaN/negative fall back to the default; everything is capped at 2^31-1.
 const normMs = (value, fallback) => {
@@ -68,10 +101,12 @@ function watchdog(idleMs, outer, controller) {
 
 // Pull-based passthrough: one upstream read per downstream demand (backpressure),
 // with idle/cancel that truly settle the consumer even if the upstream ignores signal.
-function guardedStream(upstream, { idleMs, outer, controller }) {
+function guardedStream(upstream, { idleMs, outer, controller, onChunk }) {
   const reader = upstream.getReader()
   const wd = watchdog(idleMs, outer, controller)
   const settleCancel = (why) => { try { reader.cancel(why).catch(() => {}) } catch {} }
+  const decoder = onChunk ? new TextDecoder() : null
+  let scan = ''
   return new ReadableStream({
     start(ctrl) {
       wd.stopP.then(() => {
@@ -99,7 +134,16 @@ function guardedStream(upstream, { idleMs, outer, controller }) {
       }
       if (result.done) { wd.cleanup(); ctrl.close(); return }
       wd.arm()
-      if (result.value?.byteLength) ctrl.enqueue(result.value)
+      if (result.value?.byteLength) {
+        if (onChunk) {
+          scan = (scan + decoder.decode(result.value, { stream: true })).slice(-4096)
+          if (cooldownFrame(scan)) {
+            onChunk(scan)
+            scan = ''
+          }
+        }
+        ctrl.enqueue(result.value)
+      }
     },
     cancel(why) {
       wd.stop(why)
@@ -114,15 +158,34 @@ function guardedStream(upstream, { idleMs, outer, controller }) {
  * Transport for the NunLoc relay: one HTTPS hop, no proxy, redirects never followed,
  * POST never retried, SSE/binary passed through with pull backpressure and an idle watchdog.
  */
-export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs = 60000, maxBytes = 32 * 1024 * 1024 } = {}) {
+export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 120000, idleMs = 60000, maxBytes = 32 * 1024 * 1024, state = null, cooldownMs = DEFAULT_COOLDOWN_MS } = {}) {
   if (typeof fetchImpl !== 'function') throw new Error('fetchImpl required')
   const base = new URL(baseURL)
   if (base.protocol !== 'https:') throw new Error('baseURL must be https')
   const prefix = base.pathname.replace(/\/$/, '')
-  const firstByteMs = normMs(timeoutMs, 30000)
+  const firstByteMs = normMs(timeoutMs, 120000)
   const streamIdleMs = normMs(idleMs, 60000)
   const limit = numeric(maxBytes)
   const bodyLimit = Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 32 * 1024 * 1024
+  const coolMs = normMs(cooldownMs, 0)
+  const rememberLimit = (model, code, message) => {
+    if (!state || !(coolMs > 0)) return
+    const until = Date.now() + coolMs
+    const poolWide = /^(?:free_usage_limit_reached|usage_limit_reached|insufficient_quota|quota_exceeded|insufficient_balance)$/i.test(code || '')
+    try { state.cooldowns?.set(poolWide ? '*' : (model || '*'), { until, code: code || 'rate_limited' }) } catch {}
+    state.lastError = {
+      at: Date.now(),
+      code: String(code || 'rate_limited').slice(0, 80),
+      message: String(message ?? '').replace(/\s+/g, ' ').slice(0, 200),
+      model: model || '',
+      status: 429,
+    }
+  }
+  const activeCooldown = (model) => {
+    if (!state?.cooldowns) return null
+    const hit = state.cooldowns.get(model || '*') ?? state.cooldowns.get('*')
+    return hit && hit.until > Date.now() ? hit : null
+  }
 
   async function perform(input, init = {}) {
     if (init === null || typeof init !== 'object' || Array.isArray(init)) return fail(400, 'bad_request', '无效的请求选项')
@@ -161,6 +224,13 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
     }
     // No hand-computed content-length: fetch derives it, and a wrong value corrupts
     // FormData/multipart boundaries and stream bodies.
+
+    const model = method === 'POST' ? modelOf(body) : ''
+    const cooling = method === 'POST' ? activeCooldown(model) : null
+    if (cooling) {
+      const wait = Math.max(1, Math.ceil((cooling.until - Date.now()) / 1000))
+      return fail(429, 'rate_limited', `NunLoc 免费池仍在冷却（约 ${wait} 秒），本次请求未发出`, { 'retry-after': String(wait) })
+    }
 
     const controller = new AbortController()
     const TIMED_OUT = Symbol('timed_out')
@@ -230,8 +300,9 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
     }
     if (status === 429) {
       dropBody(res)
-      const retry = res.headers.get('retry-after') || '5'
-      return fail(429, 'rate_limited', 'NunLoc 限流，请稍后重试', { 'retry-after': retry })
+      rememberLimit(model, 'rate_limited', '上游 HTTP 429')
+      const retry = res.headers.get('retry-after') || '60'
+      return fail(429, 'rate_limited', `NunLoc 上游 429${res.headers.get('retry-after') ? '' : '（未提供 retry-after，按 60 秒冷却）'}`, { 'retry-after': retry })
     }
 
     const type = (res.headers.get('content-type') || '').toLowerCase()
@@ -245,7 +316,13 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
     }
 
     if (type.includes('text/event-stream')) {
-      return new Response(guardedStream(res.body, { idleMs: streamIdleMs, outer, controller }), { status, headers: keep })
+      const onChunk = method === 'POST'
+        ? (text) => {
+          const code = text.match(/"code"\s*:\s*"([^"]+)"/)?.[1] || 'rate_limited'
+          rememberLimit(model, code, 'event-stream error frame')
+        }
+        : null
+      return new Response(guardedStream(res.body, { idleMs: streamIdleMs, outer, controller, onChunk }), { status, headers: keep })
     }
 
     // Binary payloads (audio/speech, image bytes, files) must never pass through the utf8
@@ -286,9 +363,14 @@ export function createRelay({ fetchImpl, baseURL, key, timeoutMs = 30000, idleMs
     if (err) {
       const message = String(typeof err === 'string' ? err : err.message ?? err.msg ?? err.detail ?? err.code ?? '上游返回错误').slice(0, 400)
       const label = `${message} ${typeof err === 'object' ? err.code ?? '' : ''} ${typeof err === 'object' ? err.type ?? '' : ''}`
-      const modelMissing = typeof err === 'object' && /^(model_not_found|model_unavailable|unsupported_model)$/i.test(String(err.code ?? '').trim())
-      const mapped = status !== 200 ? status : modelMissing ? 404 : QUOTA_WORDS.test(label) ? 429 : RATE_WORDS.test(label) ? 429 : AUTH_WORDS.test(label) ? 401 : 400
-      const headers = mapped === 429 ? { 'retry-after': '5' } : mapped === 401 || mapped === 403 || modelMissing ? { 'x-magpie-sign-in': 'kept' } : {}
+      const code = typeof err === 'object' ? String(err.code ?? '').trim() : ''
+      const klass = classifyError({ status, code, type: typeof err === 'object' ? String(err.type ?? '').trim() : '', message: label })
+      const mapped = klass.mapped
+      if (klass.quota || klass.rate) rememberLimit(model, code || (klass.quota ? 'quota_exceeded' : 'rate_limited'), message)
+      const headers = mapped === 429
+        ? { 'retry-after': res.headers.get('retry-after') || (klass.quota ? '60' : '') }
+        : mapped === 401 || mapped === 403 || klass.modelMissing ? { 'x-magpie-sign-in': 'kept' } : {}
+      if (headers['retry-after'] === '') delete headers['retry-after']
       return json({ error: { message, type: err.type ?? 'api_error', code: err.code ?? 'upstream_error', status: mapped } }, mapped, headers)
     }
     return new Response(text, { status, headers: keep })

@@ -5,7 +5,7 @@ Single-account Magpie provider plugin for `https://nun.loc.cc`. OpenAI-compatibl
 Install (authoritative spec):
 
 ```powershell
-magpie plugin add github:nircikt/magpie-nunloc#db08295009df177002c1f0463749c63033ed6cb0
+magpie plugin add github:nircikt/magpie-nunloc#f1bbcabfa092171472a93673cd8f3702bf16f090
 magpie plugin login nunloc
 magpie provider on nunloc
 magpie provider test nunloc

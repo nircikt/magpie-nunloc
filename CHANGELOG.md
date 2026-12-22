@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.3 — 2026-12-23
+
+- 修复“总是显示限流”：一次 429 的 `lastError` 在后续成功请求后立即失效；额度卡只显示仍处于冷却中的范围，模型级限流不再伪装成上游免费池。
+- HTTP 429 现在读取并解析上游 body（最多 8 KiB），保留 `free_usage_limit_reached` 等真实 code；quota 类错误返回 `insufficient_quota`，频率类返回 `rate_limit_error`，并附带可读的“免费池额度已用尽/频率限流”文案。
+- 本地冷却与 `retry-after` 对齐：有上游头时按头执行，quota 无头时保守 60 秒；`cooldownMs` 默认改为 60 秒。池级冷却只影响 `*`，未知模型的 429 不再阻塞已知模型。
+- 5xx 上游 body 统一为 `upstream_5xx` / `service_paused`，不再把 Cloudflare 的 “origin is overloaded” 原样透传给宿主，避免被宿主正则误判成限流。
+- SSE 错误帧识别扩展：除了 `code`/`type`，`An error occurred. Retrying automatically…` 这类无 code 的上游重试帧也会记录短冷却。
+- `ETIMEDOUT` 不再触发直连回退；POST 不会因超时被重放，避免重复生成/计费。`ECONNREFUSED` / `proxyconnect` 等连接失败仍回退一次。
+- 面板 Cookie 失效提示改为“不影响聊天”，并新增“只更新面板 Cookie”登录方式：复用已存的 API Key 和连接地址，只更新 `zpanel_session`。
+- 面板读取在 body 层也竞速 deadline；注入 fetch 忽略 abort 时不会挂住单飞。面板返回 HTML 时明确报“非 JSON（可能被 Cloudflare 拦截）”。
+- 额度卡增加当前窗口、最近使用、面板未绑定 Key/模型未同步状态；`contextLimit` 作为显式选项，供应商未声明上下文时仍不猜测。
+- `provider.models` 支持 `ctx.refresh/asked` 绕过目录缓存，“重新获取模型”会真正重取；新增 22 项回归，总计 119 项全绿。
 ## 0.2.2 — 2026-12-18
 
 - 429 诊断：NunLoc 的 Apex Atlas / Prime Sirius 实际由 opencode-zen-free 提供，free_usage_limit_reached 是上游免费池配额，不是账号金币余额；面板余额与站点日志可同时验证。

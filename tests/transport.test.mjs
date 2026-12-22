@@ -405,3 +405,15 @@ test('proxy failure detection is narrow and direct can be disabled', async () =>
   await assert.rejects(fetch('https://api.nun.loc.cc/p/v1/models'))
   assert.equal(directCalls, 0)
 })
+
+test('ETIMEDOUT is not a proxy failure and never replays a generation POST', async () => {
+  const timeout = () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ETIMEDOUT' } })
+  assert.equal(isProxyFailure(timeout()), false)
+  let directCalls = 0
+  const fetch = createResilientFetch({
+    hostFetch: async () => { throw timeout() },
+    directFetch: async () => { directCalls++; return new Response('{}') },
+  })
+  await assert.rejects(fetch('https://api.nun.loc.cc/p/v1/chat/completions', { method: 'POST', body: '{"model":"Apex Atlas"}' }), /fetch failed/)
+  assert.equal(directCalls, 0)
+})

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 
 const root = resolve(process.argv[2] || '.');
-const tag = process.argv[3] || 'v0.2.0';
+const tag = process.argv[3] || 'v0.2.3';
 const run = (cmd, args, cwd = root) => execFileSync(cmd, args, { cwd, encoding: 'utf8', timeout: 90000 }).trim();
 const git = (...args) => run('git', args);
 let failures = 0;

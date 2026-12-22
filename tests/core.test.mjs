@@ -132,3 +132,62 @@ test('factory registers models before sign-in and loader guards missing credenti
    assert.equal(p.tool, undefined); assert.equal(p.tools, undefined); assert.equal(p.auth.single, true); assert.equal(p.provider.id, 'nunloc');
   const r = await p.auth.methods[0].authorize({ baseURL: base, key: 'fixture' }); assert.equal(r.type, 'success');
 });
+
+test('contextLimit is opt-in and never overrides vendor-declared context', () => {
+  const fallback = fallbackModels(base, false, { contextLimit: 200000 })['Apex Atlas'];
+  assert.equal(fallback.limit.context, 200000);
+  assert.equal(fallbackModels(base)['Apex Atlas'].limit, undefined);
+  const vendor = modelEntry({ id: 'vendor', context_length: 12345 }, base, false, { contextLimit: 200000 });
+  assert.equal(vendor.limit.context, 12345);
+});
+test('catalog refresh bypasses success and failure caches', async () => {
+  let count = 0;
+  const catalog = createCatalog(async () => { count++; return Response.json({ data: [{ id: 'Apex Atlas' }] }); });
+  await catalog(auth); await catalog(auth); assert.equal(count, 1);
+  await catalog(auth, { refresh: true }); assert.equal(count, 2);
+  let fails = 0;
+  const broken = createCatalog(async () => { fails++; return new Response('', { status: 302, headers: { location: 'https://www.google.com/' } }); });
+  await broken(auth); await broken(auth); assert.equal(fails, 1);
+  await broken(auth, { refresh: true }); assert.equal(fails, 2);
+});
+test('provider.models forwards refresh to the catalog', async () => {
+  let count = 0;
+  const plugin = await NunLocPlugin({}, { fetch: async () => { count++; return Response.json({ data: [{ id: 'Apex Atlas' }] }); } });
+  const liveAuth = { key: 'fixture-key', metadata: { baseURL: base } };
+  await plugin.provider.models({}, { auth: liveAuth });
+  await plugin.provider.models({}, { auth: liveAuth });
+  assert.equal(count, 1);
+  await plugin.provider.models({}, { auth: liveAuth, refresh: true });
+  assert.equal(count, 2);
+});
+test('cookie-only auth method merges the stored key and base URL', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nunloc-cookie-'));
+  try {
+    await writeFile(join(dir, 'plugin-auth.json'), JSON.stringify({ nunloc: { type: 'api', key: 'fixture-key', metadata: { baseURL: base, cookieHeader: 'sid=old' } } }));
+    const plugin = await NunLocPlugin({ directory: dir }, { fetch: async () => { throw new Error('offline'); } });
+    const method = plugin.auth.methods.find(m => m.label === '只更新面板 Cookie');
+    assert.ok(method);
+    const cookieValue = 'zpanel_session=' + 'fixture'; const result = await method.authorize({ cookie: 'Cookie: ' + cookieValue });
+    assert.equal(result.type, 'success');
+    assert.equal(result.key, 'fixture-key');
+    assert.equal(result.metadata.baseURL, base);
+    assert.equal(result.metadata.cookieHeader, cookieValue);
+    const empty = await method.authorize({ cookie: '   ' });
+    assert.equal(empty.type, 'failed');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('usage preserves the panel plan/user/windows after decoration', async () => {
+  const plugin = await NunLocPlugin({}, {
+    fetch: async (url) => {
+      assert.match(String(url), /\/api\/me$/);
+      return Response.json({ user: { name: 'tester' }, balance: { value: 5 }, used: { value: 1 }, requests: { total: 2 } });
+    },
+  });
+  const liveAuth = { key: 'fixture-key', metadata: { baseURL: base, cookieHeader: 'sid=fixture' } };
+  const usage = await plugin.auth.usage(async () => liveAuth);
+  assert.equal(usage.plan, 'NunLoc');
+  assert.equal(usage.user, 'tester');
+  assert.equal(usage.windows[0].name, '余额');
+  assert.equal(usage.windows[0].balance, 5);
+});

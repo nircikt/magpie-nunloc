@@ -164,7 +164,9 @@ const REPLAYABLE = (body) => {
 export function isProxyFailure(err) {
   if (!err || err.name === 'AbortError' || err.name === 'TimeoutError') return false
   const code = String(err.cause?.code ?? err.code ?? '')
-  if (['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT'].includes(code)) return true
+  // ETIMEDOUT is deliberately absent: the request may already have reached the upstream,
+  // and replaying a generation POST after a timeout can bill the same prompt twice.
+  if (['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code)) return true
   return /proxyconnect|proxy connection|ECONNREFUSED/i.test(String(err.message ?? ''))
 }
 

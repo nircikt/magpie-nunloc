@@ -28,8 +28,9 @@ export function loginRecord(inputs) {
   const baseURL = baseOf(inputs?.baseURL);
   const key = keyOf({ key: inputs?.key });
   if (!key || /[\r\n]/.test(key)) throw new Error('key_invalid: API Key 为空或格式有误');
-  const cookieHeader = typeof inputs?.cookie === 'string' ? inputs.cookie.trim() : '';
-  if (/[\r\n]/.test(cookieHeader)) throw new Error('cookie_invalid: Cookie 应为单行');
+  const rawCookie = typeof inputs?.cookie === 'string' ? inputs.cookie.trim().replace(/^cookie:\s*/i, '').trim() : '';
+  if (/[\r\n]/.test(rawCookie)) throw new Error('cookie_invalid: Cookie 应为单行');
+  const cookieHeader = rawCookie;
   return { type: 'success', key, metadata: { baseURL, ...(cookieHeader ? { cookieHeader } : {}) } };
 }
 export function configDirectory(input = {}) {

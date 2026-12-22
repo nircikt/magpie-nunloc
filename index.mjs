@@ -1,8 +1,9 @@
-import { NAME, PROVIDER, SDK, SITE, UNCONFIGURED, credentials, loginRecord, importCustom, configDirectory } from './src/auth.mjs';
+import { NAME, PROVIDER, SDK, SITE, UNCONFIGURED, credentials, loginRecord, importCustom, storedAccount, configDirectory } from './src/auth.mjs';
 import { createCatalog, fallbackModels } from './src/catalog.mjs';
 import { createRelay } from './src/relay.mjs';
 import { createPanel } from './src/panel.mjs';
 import { createDirectFetch, createResilientFetch } from './src/transport.mjs';
+import { withStatus } from './src/status.mjs';
 
 export const NunLocPlugin = async (input = {}, options = {}) => {
   input ??= {}; options ??= {};
@@ -19,28 +20,16 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
     : options.direct === true
       ? directFetch
       : createResilientFetch({ hostFetch, directFetch, allowDirect: options.direct !== false });
-  const state = { cooldowns: new Map(), lastError: null };
+  const state = { cooldowns: new Map(), lastError: null, lastSuccessAt: 0, lastRequest: null };
   const directory = configDirectory(input);
   const catalog = createCatalog(fetchImpl, options);
   const panel = createPanel({ fetchImpl });
   const actions = input.magpie?.cardActions === true ? [{ id: 'console', label: '打开 NunLoc 控制台' }] : [];
-  const withStatus = result => {
-    const windows = Array.isArray(result?.windows) ? [...result.windows] : [];
-    const now = Date.now();
-    const active = [...state.cooldowns.values()].find(item => item.until > now);
-    if (active) {
-      windows.push({ name: '上游免费池', aside: true, display: `冷却中 · ${Math.max(1, Math.ceil((active.until - now) / 1000))} 秒` });
-    } else if (state.lastError && now - state.lastError.at < 600000) {
-      const minutes = Math.max(1, Math.round((now - state.lastError.at) / 60000));
-      windows.push({ name: '上游免费池', aside: true, display: `${state.lastError.code} · ${minutes} 分钟前` });
-    }
-    return { ...result, windows };
-  };
   return {
     config: async cfg => {
       if (!cfg || typeof cfg !== 'object') return;
       cfg.provider ??= {};
-      cfg.provider[PROVIDER] ??= { name: NAME, npm: SDK, api: UNCONFIGURED, models: fallbackModels(), searches: false };
+      cfg.provider[PROVIDER] ??= { name: NAME, npm: SDK, api: UNCONFIGURED, models: fallbackModels(UNCONFIGURED, false, options), searches: false };
     },
     auth: {
       provider: PROVIDER,
@@ -52,11 +41,26 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
           prompts: [
             { type: 'text', key: 'baseURL', message: '连接地址（含路径前缀和 /v1）', placeholder: 'https://api.nun.loc.cc/<前缀>/v1' },
             { type: 'password', key: 'key', message: 'NunLoc API Key', placeholder: 'om-…' },
-            { type: 'password', key: 'cookie', message: '面板 Cookie（可留空；用于余额、日志查询）', placeholder: '' },
+            { type: 'password', key: 'cookie', message: '面板 Cookie（可留空；用于余额查询，不影响聊天）', placeholder: 'zpanel_session=…' },
           ],
           async authorize(values) {
             try { return loginRecord(values); }
             catch (e) { return { type: 'failed', error: e.message }; }
+          },
+        },
+        {
+          type: 'api', label: '只更新面板 Cookie',
+          prompts: [
+            { type: 'password', key: 'cookie', message: '新的面板 Cookie（含 zpanel_session=；在 nun.loc.cc 登录后复制）', placeholder: 'zpanel_session=…' },
+          ],
+          async authorize(values) {
+            try {
+              if (!values?.cookie || !String(values.cookie).trim()) throw new Error('Cookie 不能为空');
+              const stored = await storedAccount(directory);
+              const baseURL = stored?.metadata?.baseURL;
+              if (!baseURL || !stored?.key) throw new Error('请先用「API Key + 控制台连接地址」登录');
+              return loginRecord({ baseURL, key: stored.key, cookie: values.cookie });
+            } catch (e) { return { type: 'failed', error: e.message }; }
           },
         },
         {
@@ -92,10 +96,10 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
       async usage(getAuth, provider, context = {}) {
         try {
           const result = await panel.usage(await getAuth(), context ?? {});
-          const decorated = withStatus(result);
+          const decorated = withStatus(state, result);
           return actions.length ? { ...decorated, actions } : decorated;
         } catch {
-          return { ...withStatus({ plan: NAME, windows: [], signIn: 'kept', error: '面板用量暂未读取；API Key 保持不变' }), ...(actions.length ? { actions } : {}) };
+          return { ...withStatus(state, { plan: NAME, windows: [], signIn: 'kept', error: '面板用量暂未读取；API Key 保持不变' }), ...(actions.length ? { actions } : {}) };
         }
       },
       ...(actions.length ? {
@@ -105,6 +109,6 @@ export const NunLocPlugin = async (input = {}, options = {}) => {
         },
       } : {}),
     },
-    provider: { id: PROVIDER, async models(provider, ctx = {}) { return catalog(ctx?.auth); } },
+    provider: { id: PROVIDER, async models(provider, ctx = {}) { return catalog(ctx?.auth, { refresh: ctx?.refresh === true || ctx?.asked === true }); } },
   };
 };

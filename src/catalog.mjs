@@ -10,7 +10,7 @@ const FALLBACKS = [
   { id: 'Prime Sirius', name: 'Prime Sirius', supports_vision: false, supports_reasoning: true, supports_function_calling: true, modalities: { input: ['text'], output: ['text'] } },
 ];
 const plain = x => x && typeof x === 'object' && !Array.isArray(x);
-export function modelEntry(raw, baseURL = UNCONFIGURED, dynamic = false) {
+export function modelEntry(raw, baseURL = UNCONFIGURED, dynamic = false, opts = {}) {
   if (!plain(raw) || typeof raw.id !== 'string' || !raw.id.trim() || ['__proto__', 'prototype', 'constructor'].includes(raw.id)) return null;
   const caps = plain(raw.capabilities) ? raw.capabilities : {};
   const inputs = raw.modalities?.input ?? raw.input_modalities;
@@ -32,26 +32,30 @@ export function modelEntry(raw, baseURL = UNCONFIGURED, dynamic = false) {
   const maxOutput = raw.max_output_tokens ?? raw.limit?.output;
   if (Number.isFinite(context) && context > 0) entry.limit = { context };
   if (Number.isFinite(maxOutput) && maxOutput > 0) entry.limit = { ...entry.limit, output: maxOutput };
+  // Opt-in only: the vendor does not declare a context window, so never invent one by default.
+  const configuredContext = Number.isFinite(opts?.contextLimit) && opts.contextLimit > 0 ? opts.contextLimit : 0;
+  if (!entry.limit?.context && configuredContext > 0) entry.limit = { ...entry.limit, context: configuredContext };
   return entry;
 }
-export function fallbackModels(baseURL = UNCONFIGURED, dynamic = false) {
-  return Object.fromEntries(FALLBACKS.map(model => [model.id, modelEntry(model, baseURL, dynamic)]));
+export function fallbackModels(baseURL = UNCONFIGURED, dynamic = false, opts = {}) {
+  return Object.fromEntries(FALLBACKS.map(model => [model.id, modelEntry(model, baseURL, dynamic, opts)]));
 }
-function fallbackResult(baseURL = UNCONFIGURED) {
-  const models = fallbackModels(baseURL, true);
+function fallbackResult(baseURL = UNCONFIGURED, opts = {}) {
+  const models = fallbackModels(baseURL, true, opts);
   models[Symbol.for('magpie.fellBack')] = true;
   return models;
 }
 export function createCatalog(fetchImpl, options = {}) {
   const cache = new Map();
   const pending = new Map();
-  return async function models(auth) {
+  return async function models(auth, request = {}) {
     let c;
-    try { c = credentials(auth, options); } catch { return fallbackResult(UNCONFIGURED); }
+    try { c = credentials(auth, options); } catch { return fallbackResult(UNCONFIGURED, options); }
     const key = createHash('sha256').update(`${c.baseURL}\0${c.key}`).digest('hex');
     const old = cache.get(key);
+    const refresh = request?.refresh === true || request?.asked === true;
     const copy = v => { const x = structuredClone(v.models); if (v.failed) x[Symbol.for('magpie.fellBack')] = true; return x; };
-    if (old && old.until > Date.now()) return copy(old);
+    if (!refresh && old && old.until > Date.now()) return copy(old);
     if (!pending.has(key)) {
       const job = (async () => {
         let value;
@@ -61,11 +65,11 @@ export function createCatalog(fetchImpl, options = {}) {
           if (!r.ok) { await r.body?.cancel(); throw new Error('catalog_http'); }
           const data = await r.json();
           if (!Array.isArray(data?.data)) throw new Error('catalog_shape');
-          const entries = data.data.map(row => modelEntry(row, c.baseURL, true)).filter(Boolean);
+          const entries = data.data.map(row => modelEntry(row, c.baseURL, true, options)).filter(Boolean);
           if (!entries.length) throw new Error('catalog_empty');
           value = { models: Object.fromEntries(entries.map(m => [m.id, m])), until: Date.now() + 600000, failed: false };
         } catch {
-          value = { models: old?.models ?? fallbackModels(c.baseURL, true), until: Date.now() + 30000, failed: true };
+          value = { models: old?.models ?? fallbackModels(c.baseURL, true, options), until: Date.now() + 30000, failed: true };
         }
         if (cache.size >= 128 && !cache.has(key)) cache.delete(cache.keys().next().value);
         cache.set(key, value);

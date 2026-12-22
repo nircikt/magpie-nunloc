@@ -34,6 +34,28 @@ function waitFor(job, signal) {
   })
 }
 
+// A fetch implementation is allowed to ignore AbortSignal; the body read must not.
+function readWithSignal(reader, signal) {
+  if (!signal) return reader.read()
+  if (signal.aborted) {
+    try { reader.cancel().catch(() => {}) } catch {}
+    return Promise.reject(abortError(signal))
+  }
+  return new Promise((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const onAbort = () => {
+      cleanup()
+      try { reader.cancel().catch(() => {}) } catch {}
+      reject(abortError(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    reader.read().then(
+      value => { cleanup(); resolve(value) },
+      err => { cleanup(); reject(err) },
+    )
+  })
+}
+
 async function readTextLimited(body, maxBytes, signal) {
   if (!body) return ''
   const reader = body.getReader()
@@ -43,9 +65,8 @@ async function readTextLimited(body, maxBytes, signal) {
   signal?.addEventListener('abort', cancel, { once: true })
   try {
     for (;;) {
-      if (signal?.aborted) throw Object.assign(new Error('面板请求已取消或超时'), { code: 'panel_cancelled' })
-      const { done, value } = await reader.read()
-      if (signal?.aborted) throw Object.assign(new Error('面板请求已取消或超时'), { code: 'panel_cancelled' })
+      if (signal?.aborted) throw abortError(signal)
+      const { done, value } = await readWithSignal(reader, signal)
       if (done) break
       size += value?.byteLength ?? 0
       if (size > maxBytes) {
@@ -57,14 +78,16 @@ async function readTextLimited(body, maxBytes, signal) {
     return Buffer.concat(chunks, size).toString('utf8')
   } finally {
     signal?.removeEventListener('abort', cancel)
-    reader.releaseLock()
+    try { reader.releaseLock() } catch {}
   }
 }
 
 export function cookieOf(auth) {
   const raw = auth?.metadata?.cookieHeader
-  if (typeof raw !== 'string' || !raw.trim() || /[\r\n]/.test(raw)) return ''
-  return raw.trim()
+  if (typeof raw !== 'string') return ''
+  const cookie = raw.trim().replace(/^cookie:\s*/i, '').trim()
+  if (!cookie || /[\r\n]/.test(cookie)) return ''
+  return cookie
 }
 
 export function windowsOf(me) {
@@ -80,8 +103,20 @@ export function windowsOf(me) {
   } else if (spent !== null) {
     windows.push({ name: '已用余额', aside: true, display: `已用 ${spent}` })
   }
+  if (balance === null && typeof bal?.reason === 'string' && bal.reason.trim()) {
+    windows.push({ name: '面板状态', aside: true, display: bal.reason === 'no_key' ? '面板账号未绑定 Key' : `余额不可读（${bal.reason.trim().slice(0, 40)}）` })
+  }
+  if (me?.models_ok === false) windows.push({ name: '面板模型', aside: true, display: '未同步' })
   const requests = num(me?.requests?.total)
   if (requests !== null && requests > 0) windows.push({ name: '累计请求', aside: true, display: `${requests} 次` })
+  const current = num(me?.requests?.current)
+  if (current !== null && current > 0) windows.push({ name: '当前窗口', aside: true, display: `${current} 次` })
+  const lastUsed = num(me?.requests?.last_used)
+  if (lastUsed !== null && lastUsed > 0) {
+    const seconds = Math.max(0, Date.now() / 1000 - lastUsed)
+    const minutes = Math.max(1, Math.round(seconds / 60))
+    windows.push({ name: '最近使用', aside: true, display: minutes <= 1 ? '刚刚' : `${minutes} 分钟前` })
+  }
   return { windows, balance, spent }
 }
 
@@ -112,14 +147,20 @@ export function createPanel({ fetchImpl } = {}) {
           }, () => {}).catch(() => {})
           const res = await waitFor(request, controller.signal)
           await waitFor(checkResponse(res, path), controller.signal)
+          const contentType = res.headers.get('content-type') || ''
+          if (contentType && !/json/i.test(contentType)) {
+            await res.body?.cancel().catch(() => {})
+            throw Object.assign(new Error('面板返回非 JSON 响应（可能被 Cloudflare 拦截）'), { code: 'panel_html' })
+          }
           const text = await waitFor(readTextLimited(res.body, MAX_BYTES, controller.signal), controller.signal)
           const value = JSON.parse(text)
           // A 200 response without an authenticated user is not a successful /api/me read.
           // Do not cache it: a later valid session response must be allowed through.
           const user = value?.user
           if (!user || typeof user !== 'object' || Array.isArray(user) || Object.keys(user).length === 0) {
-            throw Object.assign(new Error('面板返回 HTTP 200，但 user 缺失或为空；当前面板未登录'), { code: 'session_required' })
+            throw Object.assign(new Error('面板返回 HTTP 200，但 user 缺失或为空；当前面板未登录（不影响聊天，请重新登录 nun.loc.cc 后更新面板 Cookie）'), { code: 'session_required' })
           }
+          if (controller.signal.aborted) throw abortError(controller.signal)
           if (cacheable) {
             cache.set(id, { value, until: Date.now() + 60000 })
             if (cache.size > 64) cache.delete(cache.keys().next().value)
@@ -144,7 +185,7 @@ export function createPanel({ fetchImpl } = {}) {
         const { windows } = windowsOf(me)
         return { plan: 'NunLoc', user: me?.user?.name ?? me?.user?.username, windows }
       } catch (err) {
-        return { plan: 'NunLoc', windows: [], error: String(err?.message ?? err).slice(0, 200), signIn: 'kept' }
+        return { plan: 'NunLoc', windows: [], error: String(err?.message ?? err).slice(0, 240), signIn: 'kept' }
       }
     },
   }

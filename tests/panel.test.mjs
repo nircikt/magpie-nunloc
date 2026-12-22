@@ -11,7 +11,10 @@ test('balance stays aside (no fabricated percentage) and missing values are omit
   assert.equal(w.windows[0].name, '余额'); assert.equal(w.windows[0].aside, true)
   assert.equal(w.windows[0].used, undefined); assert.match(w.windows[0].display, /128/); assert.match(w.windows[0].display, /12/)
   assert.equal(w.balance, 128); assert.equal(w.spent, 12)
-  assert.deepEqual(windowsOf({ balance: { value: null, found: false, reason: 'no_key' } }).windows, [])
+  const noKey = windowsOf({ user: { name: 'n' }, balance: { value: null, found: false, reason: 'no_key' } })
+  assert.equal(noKey.windows.length, 1)
+  assert.equal(noKey.windows[0].name, '面板状态')
+  assert.equal(noKey.windows[0].display, '面板账号未绑定 Key')
   assert.equal(windowsOf({ balance: { value: '128' } }).windows.length, 0)
 })
 
@@ -128,6 +131,35 @@ test('usage response size cap counts bytes and cancels an oversized stream', asy
   assert.match(result.error, /字节上限/)
   assert.equal(result.signIn, 'kept')
   assert.equal(cancelled, true)
+})
+
+test('panel body read is abandoned when fetch ignores abort', async () => {
+  let cancelled = false
+  const body = new ReadableStream({ pull() {}, cancel() { cancelled = true } })
+  const p = panel(async () => new Response(body, { headers: { 'content-type': 'application/json' } }))
+  const result = await Promise.race([
+    p.usage(auth, { timeoutMs: 5 }),
+    new Promise(resolve => setTimeout(() => resolve({ error: 'watchdog' }), 200)),
+  ])
+  assert.notEqual(result.error, 'watchdog')
+  assert.match(result.error, /超时/)
+  assert.equal(cancelled, true)
+})
+
+test('an HTML response is reported as blocked instead of a JSON parse error', async () => {
+  const p = panel(async () => new Response('<html>challenge</html>', { status: 200, headers: { 'content-type': 'text/html' } }))
+  const result = await p.usage(auth)
+  assert.equal(result.signIn, 'kept')
+  assert.match(result.error, /非 JSON/)
+})
+
+test('current-window and last-used values are shown without inventing a percentage', () => {
+  const nowSeconds = Math.floor(Date.now() / 1000)
+  const out = windowsOf({ user: { name: 'n' }, balance: { value: 1 }, requests: { total: 10, current: 2, last_used: nowSeconds - 120 } })
+  const names = out.windows.map(w => w.name)
+  assert.ok(names.includes('当前窗口'))
+  assert.ok(names.includes('最近使用'))
+  assert.match(out.windows.find(w => w.name === '最近使用').display, /2 分钟前/)
 })
 
 test('panel 401 is session_required and never marks API key expired', async () => {
